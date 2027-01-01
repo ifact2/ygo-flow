@@ -77,12 +77,6 @@ JSON 里保留 `resume` 元数据同样被拒（compile/install；例如旧库/�
 <!-- dsl-example: {} -->
 ```flow
 # ygo-flow-text/3.0  # 库模板正文：不写 resume
-auto {
-  select_card count=min
-  select_option index=0
-  select_effect_yn yes=true
-  select_yesno yes=true
-}
 activate 63166095                        # 闪刀起动-交闪
 effect { select_card card_id=9726840 count=1 zone=deck }
 summon 26077387                          # 闪刀姬-零衣
@@ -97,12 +91,6 @@ end
 <!-- dsl-example: {"resume": true, "entry": "summon id:26077387"} -->
 ```flow
 # ygo-flow-text/3.0
-auto {
-  select_card count=min
-  select_option index=0
-  select_effect_yn yes=true
-  select_yesno yes=true
-}
 activate 63166095
 effect { select_card card_id=9726840 count=1 zone=deck }
 summon 26077387

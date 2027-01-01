@@ -5,25 +5,18 @@
 # @requires: 手牌有亚马逊的叫声；卡组有亚马逊王女
 # @when: {"phase_in": ["Main1"]}
 #
-# 教学示例：多步展开线（phase 锚定 Main1 → Battle）。
+# 教学示例：多步展开线。phase 是瞬时转阶段声明（时间点），
+# 平级后续步骤才是该阶段内的行动；phase 花括号只用于转入前的连锁。
 
-auto {
-  select_card count=min
-  select_option index=0
-  select_position position=face_up_attack
+phase Main1
+activate "亚马逊的叫声"
+effect {
+  select_card "亚马逊王女" count=1
 }
-
-phase Main1 {
-  activate "亚马逊的叫声"
-  effect {
-    select_card "亚马逊王女" count=1
-  }
-  summon "亚马逊王女"
-  effect {
-    select_card "亚马逊的叫声" count=1
-  }
+summon "亚马逊王女"
+effect {
+  select_card "亚马逊的叫声" count=1
 }
-phase Battle {
-  attack any prefer=max_atk
-}
+phase Battle
+attack any prefer=max_atk
 end

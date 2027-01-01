@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 YgoPlayer contributors
 # -*- coding: utf-8 -*-
-"""Compile-time `spsummon_effect` declaration macro (RFC 20270101) — Python only.
+"""Compile-time `spsummon` declaration macro (RFC 20270101) — Python only.
 
 The macro is parsed by flow_text into a temporary node
-    {"op": "spsummon_effect", "card": "…" | "card_id": 123, "follow": [ … ]}
+    {"op": "spsummon", "card": "…" | "card_id": 123, "follow": [ … ]}
 and is expanded (before flow.validate_flow / dryrun / install) into the
 existing canonical ops (select_card / place / effect_yes / effect_no / chain /
 chain_pass).  Runtime (flow.py, TS dryrun, sidecar) never sees the macro.
@@ -23,7 +23,7 @@ Engine-guided expansion (the only installable form):
     YGO_SPSUMMON_EXPANSION_BUDGET_MS default 4000).
 
 Without a snapshot only a static preview is produced (verified=False);
-submission/install must reject it with spsummon_effect_unverified.
+submission/install must reject it with spsummon_unverified.
 
 The legacy flat gate (authoring sources only, never canonical library flows)
 rejects select_card/chain/effect_* sequences that this macro can express with
@@ -37,7 +37,7 @@ import time
 
 from . import core_dryrun
 
-MACRO_OP = 'spsummon_effect'
+MACRO_OP = 'spsummon'
 MACRO_OPS = frozenset((MACRO_OP,))
 _LIST_KEYS = ('follow', 'then', 'else', 'steps')
 _BODY_OPS = frozenset(('place', 'chain', 'chain_pass', 'effect_yes', 'effect_no'))
@@ -159,19 +159,27 @@ def _child_lists(step):
                 yield 'cases', ci, case['steps']
 
 
-def iter_macro_nodes(steps=None, path='steps'):
+def iter_macro_nodes(steps=None, path='steps', _action=None):
+    """Yield (path, step) for macro-shaped `spsummon` nodes.
+
+    2027-01-01 rename: the macro op is now `spsummon`, which collides with the
+    primitive select_idle special summon.  A macro is only a `spsummon` inside
+    an enclosing activate/chain (its effect{} / follow); a top-level (or
+    control-flow) `spsummon` is the primitive and is NOT a macro.
+    """
     for i, st in enumerate(steps or []):
         if not isinstance(st, dict):
             continue
         p = '%s[%d]' % (path, i)
-        if st.get('op') == MACRO_OP:
+        if st.get('op') == MACRO_OP and _action is not None:
             yield p, st
+        nxt = st if st.get('op') in ('activate', 'chain') else _action
         for key, ci, child in _child_lists(st):
             if ci is None:
-                for item in iter_macro_nodes(child, p + '.' + key):
+                for item in iter_macro_nodes(child, p + '.' + key, nxt):
                     yield item
             else:
-                for item in iter_macro_nodes(child, '%s.cases[%d].steps' % (p, ci)):
+                for item in iter_macro_nodes(child, '%s.cases[%d].steps' % (p, ci), nxt):
                     yield item
 
 
@@ -297,19 +305,19 @@ def _validate_node(node, path, card_db, line_map, text, warnings=None):
     cid = node.get('card_id')
     if cid is None and not name:
         errors.append(_mkerr('text_spsummon_missing_card',
-                             'spsummon_effect 必须写具体卡：spsummon_effect <整数卡号|完整卡名> { ... }（或 card_id=<整数> / card="<卡名>"）；'                             '不能是空/通配/列表。不知道召谁时用普通 select_card 写法。',
+                             'spsummon 必须写具体卡：spsummon <整数卡号|完整卡名> { ... }（或 card_id=<整数> / card="<卡名>"）；'                             '不能是空/通配/列表。不知道召谁时用普通 select_card 写法。',
                              path, line_map, text))
         return errors, {'cid': None, 'name': None}
     if cid is not None and (isinstance(cid, bool) or not isinstance(cid, int)):
-        errors.append(_mkerr('text_spsummon_effect_card_invalid',
-                             'spsummon_effect 的卡号必须是整数', path, line_map, text))
+        errors.append(_mkerr('text_spsummon_card_invalid',
+                             'spsummon 的卡号必须是整数', path, line_map, text))
         return errors, {'cid': None, 'name': name}
     if cid is None:
         allc = _db_by_name_all(card_db, name)
         if len(allc) > 1:
             ids = [c.get('id') for c in allc]
-            errors.append(_mkerr('text_spsummon_effect_card_ambiguous',
-                                 '卡名 %r 在卡库中对应多张卡 %s；请改用整数卡号（spsummon_effect <卡号>）' % (name, ids),
+            errors.append(_mkerr('text_spsummon_card_ambiguous',
+                                 '卡名 %r 在卡库中对应多张卡 %s；请改用整数卡号（spsummon <卡号>）' % (name, ids),
                                  path, line_map, text, candidates=ids))
             return errors, {'cid': None, 'name': name}
         info = allc[0] if allc else _db_by_name(card_db, name)
@@ -317,7 +325,7 @@ def _validate_node(node, path, card_db, line_map, text, warnings=None):
             cid = int(info.get('id'))
             name = info.get('name') or name
         elif card_db is not None:
-            errors.append(_mkerr('text_spsummon_effect_card_unknown',
+            errors.append(_mkerr('text_spsummon_card_unknown',
                                  '卡名 %r 在卡库中查不到；请改用精确卡名或整数卡号（card_id）' % (name,),
                                  path, line_map, text))
             return errors, {'cid': None, 'name': name}
@@ -329,8 +337,8 @@ def _validate_node(node, path, card_db, line_map, text, warnings=None):
     if follow is None:
         follow = []
     if not isinstance(follow, list):
-        errors.append(_mkerr('text_spsummon_effect_bad_body',
-                             'spsummon_effect 的块体必须是语句序列', path, line_map, text))
+        errors.append(_mkerr('text_spsummon_bad_body',
+                             'spsummon 的块体必须是语句序列', path, line_map, text))
         return errors, {'cid': cid, 'name': name}
     places = 0
     has_pass = False
@@ -338,14 +346,14 @@ def _validate_node(node, path, card_db, line_map, text, warnings=None):
     for j, st in enumerate(follow):
         bp = '%s.follow[%d]' % (path, j)
         if not isinstance(st, dict):
-            errors.append(_mkerr('text_spsummon_effect_bad_body',
-                                 'spsummon_effect 块内只能是 place / pass / effect_yes / effect_no / chain <目标卡> { ... }',
+            errors.append(_mkerr('text_spsummon_bad_body',
+                                 'spsummon 块内只能是 place / pass / effect_yes / effect_no / chain <目标卡> { ... }',
                                  bp, line_map, text))
             continue
         op = st.get('op')
         if op not in _BODY_OPS:
-            errors.append(_mkerr('spsummon_effect_scope_violation',
-                                 'spsummon_effect 块内只允许 place / pass / effect_yes / effect_no / chain <被召唤卡> { effect { ... } }；'                                 '%s 等步骤属于被召唤卡效果的结算，请写进 chain <被召唤卡> 的 effect{} 里（外层特召源自己的步骤写在宏外面/宏之前）' % (op,),
+            errors.append(_mkerr('spsummon_scope_violation',
+                                 'spsummon 块内只允许 place / pass / effect_yes / effect_no / chain <被召唤卡> { effect { ... } }；'                                 '%s 等步骤属于被召唤卡效果的结算，请写进 chain <被召唤卡> 的 effect{} 里（外层特召源自己的步骤写在宏外面/宏之前）' % (op,),
                                  bp, line_map, text, op=op))
             continue
         if op == 'place':
@@ -358,26 +366,26 @@ def _validate_node(node, path, card_db, line_map, text, warnings=None):
             has_other_trigger = True
             ccid, cname, cerr = _card_identity(st, card_db)
             if cerr == 'missing':
-                errors.append(_mkerr('spsummon_effect_scope_violation',
-                                     'spsummon_effect 块内的 chain 必须写明与宏相同的被召唤卡（chain <被召唤卡> { effect { ... } }）',
+                errors.append(_mkerr('spsummon_scope_violation',
+                                     'spsummon 块内的 chain 必须写明与宏相同的被召唤卡（chain <被召唤卡> { effect { ... } }）',
                                      bp, line_map, text))
             elif cid is not None and ccid is not None and int(ccid) != int(cid):
-                errors.append(_mkerr('spsummon_effect_scope_violation',
+                errors.append(_mkerr('spsummon_scope_violation',
                                      '块内 chain 的卡 %r 不是宏声明的被召唤卡 %r；块内只回答被召唤卡自己的登场诱发/效果，其他卡的步骤请用显式通用写法' % (cname, name),
                                      bp, line_map, text, expected=name, got=cname))
             elif cid is None and ccid is not None:
                 cid = int(ccid)
             elif name and cname and cid is None and ccid is None and str(name) != str(cname):
                 # no card_db context: identical literal names only
-                errors.append(_mkerr('spsummon_effect_scope_violation',
+                errors.append(_mkerr('spsummon_scope_violation',
                                      '块内 chain 的卡 %r 不是宏声明的被召唤卡 %r；块内只回答被召唤卡自己的登场诱发/效果' % (cname, name),
                                      bp, line_map, text, expected=name, got=cname))
     if places > 1:
-        errors.append(_mkerr('text_spsummon_effect_place_duplicate',
-                             'spsummon_effect 块内只能写一条 place 落位步骤（落位是声明，不是多次断言）',
+        errors.append(_mkerr('text_spsummon_place_duplicate',
+                             'spsummon 块内只能写一条 place 落位步骤（落位是声明，不是多次断言）',
                              path, line_map, text))
     if has_pass and has_other_trigger:
-        errors.append(_mkerr('text_spsummon_effect_contradiction',
+        errors.append(_mkerr('text_spsummon_contradiction',
                              'pass 表示不发动全部可选登场诱发，不能与 chain/effect_yes/effect_no 同写；要发动就别写 pass（显式 effect_no 也不能与 pass 同写）',
                              path, line_map, text))
     if errors:
@@ -613,11 +621,11 @@ def expand_static(doc, card_db=None, text=None, line_map=None, warnings=None):
                                                                line_map, text)
     except Exception as exc:
         return {'ok': False, 'doc': None, 'line_map': None, 'verified': False,
-                'errors': [_mkerr('spsummon_effect_unresolved',
+                'errors': [_mkerr('spsummon_unresolved',
                                   '宏静态预览展开失败: %s' % (type(exc).__name__,), None, line_map, text)],
                 'warnings': warnings, 'macro_expansion': None}
-    warn = _mkwarn('spsummon_effect_static_preview',
-                   'spsummon_effect 当前只是无快照静态预览展开（未由真实引擎确认 prompt 序列），'
+    warn = _mkwarn('spsummon_static_preview',
+                   'spsummon 当前只是无快照静态预览展开（未由真实引擎确认 prompt 序列），'
                    '不能提交/安装；请在有当前对局快照的 compile/dryrun 中验证，或改用显式 '
                    'select_card/place/effect_*/chain 写法', None, None, None)
     warnings.append(warn)
@@ -637,7 +645,7 @@ def expand_static(doc, card_db=None, text=None, line_map=None, warnings=None):
                 'strategy': 'static_preview', 'attempts': 0, 'needs_engine': True,
                 'chosen': {p: {'variant': _variant_label(choices[p]),
                                'steps': macro_steps.get(p)} for p in choices},
-                'warnings': ['spsummon_effect_static_preview']}
+                'warnings': ['spsummon_static_preview']}
     return {'ok': True, 'doc': new_doc, 'line_map': new_line_map, 'verified': False,
             'errors': [], 'warnings': warnings, 'macro_expansion': evidence}
 
@@ -723,18 +731,18 @@ def _contract_checks(macros, outer_actions, src_meta, card_db, line_map, text,
             'target': {k: target.get(k) for k in ('known', 'complete', 'calibrated', 'trigger_count', 'trigger_optional')},
         }
         if outer.get('known') and outer.get('complete') and not outer.get('special_summon'):
-            msg = ('契约显示外层 %s 的效果没有效果特殊召唤目标/落位 prompt，但声明了 spsummon_effect %s；契约仅辅助，若真实引擎可展开以引擎为准' % (oname or ocid, info.get('name') or info.get('cid')))
+            msg = ('契约显示外层 %s 的效果没有效果特殊召唤目标/落位 prompt，但声明了 spsummon %s；契约仅辅助，若真实引擎可展开以引擎为准' % (oname or ocid, info.get('name') or info.get('cid')))
             if strict and outer.get('calibrated'):
                 errors.append(_mkerr('spsummon_contract_mismatch', msg, path, line_map, text))
             else:
                 warnings.append(_mkwarn('spsummon_contract_mismatch', msg, path, line_map, text))
         if not outer.get('known') or not outer.get('complete'):
-            warnings.append(_mkwarn('spsummon_effect_contract_unverified',
+            warnings.append(_mkwarn('spsummon_contract_unverified',
                                     '外层 %s 的卡牌契约缺失或不完整（静态提取未覆盖）；编译器不据此拒绝，以真实引擎展开为准' % (oname or ocid,),
                                     path, line_map, text))
         if outer.get('multi_target') and outer.get('complete'):
-            errors.append(_mkerr('spsummon_effect_multi_target',
-                                 '契约显示外层效果的特召目标选择是多选（min/max>1）：spsummon_effect v1 只吸收单目标；请改用显式 select_card [..] count=N + place + 各自 chain 的通用写法',
+            errors.append(_mkerr('spsummon_multi_target',
+                                 '契约显示外层效果的特召目标选择是多选（min/max>1）：spsummon v1 只吸收单目标；请改用显式 select_card [..] count=N + place + 各自 chain 的通用写法',
                                  path, line_map, text))
         if target.get('known') and target.get('complete') and target.get('trigger_count', 0) <= 0:
             warnings.append(_mkwarn('spsummon_contract_mismatch',
@@ -755,18 +763,61 @@ def _trace_step_events(dr):
 
 
 def _trace_answer_events(dr):
-    """Trace answers in execution order: explicit steps AND flow.auto answers.
+    """Trace answers in execution order (explicit steps only).
 
-    2027-01-01 (user ruling): an answer produced by a written step and the same
-    answer produced by flow.auto are the same executed answer.  The macro
-    ambiguity/semantic comparison must see both; otherwise 'synthesized
-    effect_yes' and 'auto select_effect_yn yes' look semantically different
-    although both activate the trigger with the same choice (r16 sky-12).
+    2027-01-01 flow.auto removed: the canonical flow has explicit steps only;
+    mechanical defaults do not belong to the author's plan and never conflict
+    with the macro intent.  The macro ambiguity/semantic comparison therefore
+    only compares executed step answers.
     """
     out = []
     try:
         for e in ((dr.get('baseline') or {}).get('trace') or []):
-            if isinstance(e, dict) and e.get('event') in ('step', 'auto'):
+            if isinstance(e, dict) and e.get('event') == 'step':
+                out.append(e)
+    except Exception:
+        pass
+    return out
+
+
+def _trace_auto_answer_events(dr):
+    """Engine mechanic defaults in the trace (event='auto', any prompt).
+
+    2027-01-01 flow.auto removed: these are engine policy, not authored steps,
+    and _trace_answer_events stays step-only.  The macro candidates' semantic
+    signature still compares EXECUTED answers: a synthesized step and the same
+    answer produced by the unconditional mechanic default are the same answer
+    (otherwise the `select_card` target-select / yn variants would be reported
+    as a false spsummon_ambiguous).
+    """
+    out = []
+    try:
+        for e in ((dr.get('baseline') or {}).get('trace') or []):
+            if isinstance(e, dict) and e.get('event') == 'auto':
+                out.append(e)
+    except Exception:
+        pass
+    return out
+
+
+def _trace_mechanic_yes_events(dr):
+    """Engine mechanic defaults that answered a y/n window with yes.
+
+    2027-01-01 flow.auto removed: these are NOT author intent (they stay out of
+    _trace_answer_events / the semantic signature), but for a macro's declared
+    intent ("empty block = decline", "chain = activate") the executed answer
+    still matters: an unopposed yes from the mechanic default activates the
+    trigger and contradicts a decline macro.
+    """
+    out = []
+    try:
+        for e in ((dr.get('baseline') or {}).get('trace') or []):
+            if not isinstance(e, dict) or e.get('event') != 'auto':
+                continue
+            if str(e.get('prompt') or '') not in ('select_effect_yn', 'select_yesno'):
+                continue
+            ch = e.get('choice') or []
+            if ch and str(ch[0]).strip().lower() == 'yes':
                 out.append(e)
     except Exception:
         pass
@@ -795,12 +846,17 @@ def _semantic_signature(dr):
     keep_place) instead of reporting a false ambiguity.  Everything else
     (target select, trigger answers, body steps) must match exactly.
 
-    2027-01-01: explicit-step answers and flow.auto answers are both executed
-    answers (see _trace_answer_events); an explicit `effect_yes` and an auto
-    `select_effect_yn yes` on the same prompt are therefore the SAME answer.
+    2027-01-01 flow.auto removed: only explicit step answers participate (see
+    _trace_answer_events); mechanical defaults are engine policy, not authored
+    intent.
     """
     sig = []
-    for e in _trace_answer_events(dr):
+    # 2027-01-01: compare executed answers in trace order.  _trace_answer_events
+    # stays step-only; engine mechanic defaults (event='auto') are folded in
+    # here so a synthesized step and the same mechanic-default answer match.
+    for e in ((dr.get('baseline') or {}).get('trace') or []):
+        if not isinstance(e, dict) or e.get('event') not in ('step', 'auto'):
+            continue
         if str(e.get('prompt') or '') == 'select_place':
             continue
         ch = e.get('choice')
@@ -834,16 +890,14 @@ def _macro_intents(macros):
 def _macro_intent_conflict(dr, intents, exp_steps):
     """Return a reason when executed answers contradict the macro's DSL intent.
 
-    * decline (empty block/pass): no y/n window may be answered yes (neither by
-      an explicit step nor by flow.auto) -- auto select_effect_yn yes must not
-      turn an empty block into an activation.
+    * decline (empty block/pass): no y/n window may be answered yes by an
+      explicit step.
     * activate (chain written): some y/n answer must be yes or the macro's chain
       step itself must have executed (chain offer) -- a chain declaration must
       not silently end up declined.
 
-    This is what makes the compiler resolve auto/macro yn conflicts by itself
-    instead of reporting `spsummon_effect_ambiguous` and asking the model to
-    delete its auto mapping.
+    2027-01-01 flow.auto removed: there is no author auto mapping to conflict
+    with; the macro intent is the only authored intent.
     """
     if not intents:
         return None
@@ -863,6 +917,8 @@ def _macro_intent_conflict(dr, intents, exp_steps):
             if (e.get('event') == 'step' and str(e.get('op') or '') == 'chain'
                     and str(e.get('path') or '') in chain_paths):
                 answers.append('chain_offer')
+        if _trace_mechanic_yes_events(dr):
+            answers.append('yes')
         for p, kind in intents.items():
             if kind == 'decline':
                 if any(a == 'yes' for a in answers):
@@ -1001,9 +1057,9 @@ def expand_with_engine(settings, se, doc, *, text=None, line_map=None, snapshot=
     evidence['candidates_total'] = total
     # 2027-01-01 user ruling: chain = activation intent, empty block = decline.
     # A candidate whose executed answers contradict the declared DSL intent is
-    # not a valid expansion (e.g. empty block silently activated by
-    # flow.auto select_effect_yn yes=true) -- the compiler resolves the auto
-    # conflict instead of reporting a false ambiguity to the model.
+    # not a valid expansion (e.g. an empty block whose trigger was activated by
+    # a wrong expansion) -- the compiler keeps the intent-consistent expansion
+    # instead of reporting a false ambiguity to the model.
     intents = _macro_intents(macros)
     import itertools
     attempts = 0
@@ -1075,8 +1131,8 @@ def expand_with_engine(settings, se, doc, *, text=None, line_map=None, snapshot=
         if len(sigs) > 1:
             evidence['ambiguous'] = True
             evidence['accepted_candidates'] = len(accepted)
-            err = _mkerr('spsummon_effect_ambiguous',
-                         '有多个都被引擎接受、但实际作答序列不同的宏展开候选（例如一个合成 effect_no、另一个不合成却被 flow.auto 自动回答）。请显式写 effect_yes/effect_no，或删掉 flow.auto 里与登场诱发冲突的映射后再编译；若同时触发其他卡/多目标，请改用显式 select_card/place/effect_*/chain 通用写法',
+            err = _mkerr('spsummon_ambiguous',
+                         '有多个都被引擎接受、但实际作答序列不同的宏展开候选（例如一个合成 effect_no、另一个合成 effect_yes）。请显式写 effect_yes/effect_no；若同时触发其他卡/多目标，请改用显式 select_card/place/effect_*/chain 通用写法',
                          order[0] if order else None, line_map, text)
             return {'ok': False, 'doc': None, 'line_map': None, 'verified': False,
                     'errors': [err], 'warnings': warnings, 'macro_expansion': evidence,
@@ -1090,8 +1146,8 @@ def expand_with_engine(settings, se, doc, *, text=None, line_map=None, snapshot=
                 _has_place = any(isinstance(s, dict) and s.get('op') == 'place'
                                  for s in (_mn.get('follow') or []))
                 if _has_place and not (_chosen_opts.get(_mp) or {}).get('place'):
-                    warnings.append(_mkwarn('spsummon_effect_place_unused',
-                                            'spsummon_effect 声明的 place 落位步骤在本次展开中没有被引擎采纳（引擎没有询问该 select_place，或唯一合法落位）：已忽略并沿用默认/唯一落位',
+                    warnings.append(_mkwarn('spsummon_place_unused',
+                                            'spsummon 声明的 place 落位步骤在本次展开中没有被引擎采纳（引擎没有询问该 select_place，或唯一合法落位）：已忽略并沿用默认/唯一落位',
                                             _mp, line_map, text))
         except Exception:
             pass
@@ -1104,7 +1160,7 @@ def expand_with_engine(settings, se, doc, *, text=None, line_map=None, snapshot=
         evidence['accepted_candidates'] = len(accepted)
         evidence['truncated'] = bool(exhausted and not all_tried)
         if evidence['truncated']:
-            warnings.append(_mkwarn('spsummon_effect_candidates_truncated',
+            warnings.append(_mkwarn('spsummon_candidates_truncated',
                                     '宏展开在接受候选后因尝试/时间上限停止继续搜索；已接受候选由真实引擎验证，但歧义检查未覆盖全部候选（可显式写 effect_yes/effect_no 消除歧义）',
                                     order[0] if order else None, line_map, text))
         if isinstance(pick.get('line_map'), dict):
@@ -1114,7 +1170,7 @@ def expand_with_engine(settings, se, doc, *, text=None, line_map=None, snapshot=
                 'verified': True, 'errors': [], 'warnings': warnings,
                 'macro_expansion': evidence, 'needs_engine': False}
     if not all_tried:
-        err = _mkerr('spsummon_effect_unresolved',
+        err = _mkerr('spsummon_unresolved',
                      '宏展开的尝试/时间预算耗尽（attempts=%d/%d，候选 %d/%d，%d ms）：没有找到通过真实引擎的展开。请显式写 effect_yes/effect_no/select_card，或用显式 select_card/place/effect_*/chain 通用写法' % (attempts, max_attempts, seen, total, int((time.time() - t0) * 1000)),
                      order[0] if order else None, line_map, text)
         evidence['unresolved'] = True
@@ -1146,7 +1202,7 @@ def _err_path_for(paths, p):
 
 def _classify_failures(failures, macros, src_meta, order, card_db, line_map, text, settings):
     if not failures:
-        return [_mkerr('spsummon_effect_unresolved',
+        return [_mkerr('spsummon_unresolved',
                        '宏展开没有可接受的候选（无失败详情）；请改用显式 select_card/place/effect_*/chain 写法',
                        order[0] if order else None, line_map, text)]
     def _score(f):
@@ -1159,7 +1215,7 @@ def _classify_failures(failures, macros, src_meta, order, card_db, line_map, tex
     path_meta = best.get('paths') or {}
     reason = best.get('reason')
     if reason == 'assumption_dependent':
-        return [_mkerr('spsummon_effect_assumption_dependent',
+        return [_mkerr('spsummon_assumption_dependent',
                        '宏展开只有依赖乐观假设（未知信息/条件）才成立；拒绝自动展开。等当前快照下信息已知后再编译，或改用显式 select_card/place/effect_*/chain 写法',
                        macro0, line_map, text)]
     rerrs = best.get('resolution_errors') or []
@@ -1168,10 +1224,10 @@ def _classify_failures(failures, macros, src_meta, order, card_db, line_map, tex
         prompt = str(r.get('prompt') or '?')
         rpath = str(r.get('path') or '')
         if prompt in ('select_effect_yn', 'select_yesno', 'select_chain'):
-            return [_mkerr('spsummon_effect_trigger_unanswered',
+            return [_mkerr('spsummon_trigger_unanswered',
                            '被召唤卡（或该行动）的登场诱发窗口停在 %s，块内没有写它的发动/拒绝；空块只对可选诱发合成 effect_no，强制诱发不能拒绝。请在块内写 chain <被召唤卡> { effect { ... } } 覆盖其结算，或显式 effect_yes/effect_no；多诱发请按提问顺序写多条 effect_*/chain' % (prompt,),
                            rpath or macro0, line_map, text, prompt=prompt)]
-        return [_mkerr('spsummon_effect_trigger_unresolved',
+        return [_mkerr('spsummon_trigger_unresolved',
                        '被召唤卡的登场诱发已发动/将结算，但其结算 prompt %s 没有被块内 chain 的 effect{} 覆盖；在 chain <被召唤卡> { effect { ... } } 里补上该 prompt 的步骤（select_card/place/option/…）' % (prompt,),
                        rpath or macro0, line_map, text, prompt=prompt)]
     errs = best.get('errors') or []
@@ -1185,7 +1241,7 @@ def _classify_failures(failures, macros, src_meta, order, card_db, line_map, tex
         op = (meta or {}).get('op') or ''
         info = src_meta.get(mpath) or {}
         if not meta:
-            return [_mkerr('spsummon_effect_unresolved',
+            return [_mkerr('spsummon_unresolved',
                            '宏之外的 flow 步骤在真实引擎推演中先失败（%s：%s）；先修复该步骤或让它在宏位置之前结算，再重新编译宏' % (e0.get('code') or '?', str(e0.get('message') or '')[:200]),
                            ep or macro0, line_map, text)]
         if meta.get('synth') and op == 'select_card':
@@ -1193,20 +1249,20 @@ def _classify_failures(failures, macros, src_meta, order, card_db, line_map, tex
                 action = next((a for p, _n, a in macros if p == mpath), None)
                 outer = _outer_contract(action, card_db)[2]
                 if outer.get('special_summon'):
-                    return [_mkerr('spsummon_effect_target_not_offered',
-                                   '在当前快照的效果特召目标 select_card prompt 上找不到可映射到 %s 的合法 offer：确认目标此刻在合法区域（额外/手牌/卡组/墓地）且可被该效果特殊召唤；若这个 select_card 其实是特召源自己的其他选卡（cost/检索/送墓），请把该步骤写在宏之前的外层 effect 里，不要用 spsummon_effect 吸收它' % (info.get('name') or info.get('cid'),),
+                    return [_mkerr('spsummon_target_not_offered',
+                                   '在当前快照的效果特召目标 select_card prompt 上找不到可映射到 %s 的合法 offer：确认目标此刻在合法区域（额外/手牌/卡组/墓地）且可被该效果特殊召唤；若这个 select_card 其实是特召源自己的其他选卡（cost/检索/送墓），请把该步骤写在宏之前的外层 effect 里，不要用 spsummon 吸收它' % (info.get('name') or info.get('cid'),),
                                    mpath, line_map, text)]
-                return [_mkerr('spsummon_effect_unmodeled_prompt',
+                return [_mkerr('spsummon_unmodeled_prompt',
                                '宏位置遇到的真实 prompt 是 %s（不是对 %s 的效果特召目标选择）：把该 prompt 的步骤写在宏外对应位置，或改用显式 select_card 写法；宏只吸收“本效果对这张卡的效果特召目标选择”' % (prompt or '?', info.get('name') or info.get('cid')),
                                mpath, line_map, text)]
-            return [_mkerr('spsummon_effect_unmodeled_prompt',
+            return [_mkerr('spsummon_unmodeled_prompt',
                            '宏位置遇到的真实 prompt 是 %s（不是对 %s 的效果特召目标选择）：请把该 prompt 的步骤写在宏外（宏之前/之后的外层 effect），或改用显式 select_card 写法' % (prompt or '?', info.get('name') or info.get('cid')),
                            mpath, line_map, text)]
         if prompt in ('select_effect_yn', 'select_yesno', 'select_chain') and op in ('effect_yes', 'effect_no', 'chain', 'chain_pass'):
-            return [_mkerr('spsummon_effect_scope_violation',
+            return [_mkerr('spsummon_scope_violation',
                            '块内为被召唤卡写的 %s 无法映射当前的 %s prompt：可能同时触发了其他卡、目标没有登场、或该诱发不是这个 prompt 形态。块内只回答被召唤卡自己的登场触发窗口；同时触发的其他卡/多目标/foreign prompt 请把相应步骤移出宏，用显式 select_card/place/effect_*/chain 通用写法；若目标没有触发，检查它是否确被本效果特殊召唤' % (op, prompt),
                            origin, line_map, text, prompt=prompt)]
-        return [_mkerr('spsummon_effect_scope_violation',
+        return [_mkerr('spsummon_scope_violation',
                        '块内步骤 %s 落在 prompt %s 上无法映射：块内只应回答被召唤卡的登场触发结算（先 chain <被召唤卡> { effect { ... } } 或 effect_yes/effect_no），不要把外层特召源自己的结果步骤塞进宏里；外层步骤写在宏之前/之后' % (op or '?', prompt or '?'),
                        origin, line_map, text, prompt=prompt)]
     unex = best.get('unexecuted') or []
@@ -1219,18 +1275,18 @@ def _classify_failures(failures, macros, src_meta, order, card_db, line_map, tex
         meta = path_meta.get(up) if up else None
         op = (meta or {}).get('op') or ''
         if op in ('chain', 'effect_yes', 'chain_pass', 'effect_no'):
-            return [_mkerr('spsummon_effect_trigger_unavailable',
+            return [_mkerr('spsummon_trigger_unavailable',
                            '在宏位置没有等到被召唤卡的登场诱发 prompt（声明的 %s 没有被引擎采用）：确认目标确被本效果特殊召唤、且它在这个时点会触发可选/强制登场诱发；若触发条件不满足，块内不要写 chain/effect_yes/effect_no（例如空块就没有触发窗口）。仍是失败时请改用显式写法' % (op,),
                            macro0, line_map, text)]
-        return [_mkerr('spsummon_effect_unresolved',
+        return [_mkerr('spsummon_unresolved',
                        '宏展开步骤 %s 没有被引擎执行（%s）：目标特召 prompt 可能不存在或是固定对象；请显式写 select_card/place/effect_*/chain 或确认当前快照确实会走到该效果特召' % (up or '?', op or '?'),
                        macro0, line_map, text)]
     if reason == 'engine_unavailable':
-        return [_mkerr('spsummon_effect_unverified',
+        return [_mkerr('spsummon_unverified',
                        '真实引擎/快照在宏展开时不可用（%s%s）：无快照静态预览不能安装，请在引擎可用后重新 compile/dryrun，或改用显式 select_card/place/effect_*/chain 写法' % (best.get('error') or '?', (':' + str(best.get('detail'))) if best.get('detail') else ''),
                        macro0, line_map, text)]
     e0 = (errs[0] if errs and isinstance(errs[0], dict) else {})
-    return [_mkerr('spsummon_effect_unresolved',
+    return [_mkerr('spsummon_unresolved',
                    '宏展开没有通过真实引擎的候选（attempts=%s）；请改用显式 select_card/place/effect_*/chain；最后一个错误：%s' % (best.get('reason') or '?', str(e0.get('message') or '')[:200]),
                    macro0, line_map, text)]
 
@@ -1317,7 +1373,7 @@ def _suggest_macro_text(card_ref, action, follow_base, pat):
     ac = _quote_card_name(action_card or (('id:%s' % action.get('card_id')) if action.get('card_id') else '<外层卡>'))
     ref_q = _quote_card_name(card_ref)
     lines = []
-    lines.append('# 把旧平铺写法改写为 spsummon_effect（宏只写被召唤卡自己的登场触发窗口）：')
+    lines.append('# 把旧平铺写法改写为 spsummon（宏只写被召唤卡自己的登场触发窗口）：')
     lines.append('activate %s' % ac)
     lines.append('effect {')
     if isinstance(action.get('follow'), list):
@@ -1332,11 +1388,11 @@ def _suggest_macro_text(card_ref, action, follow_base, pat):
                                  (' column=%s' % s.get('column')) if s.get('column') is not None else ''))
                 break
     lines.append('  # …特召源自己的其他选卡/步骤留在宏外（宏之前）…')
-    lines.append('  spsummon_effect %s {' % ref_q)
+    lines.append('  spsummon %s {' % ref_q)
     tgt = _quote_card_name(pat.get('card') or card_ref)
     lines.append('    chain %s { effect { # 被召唤卡触发结算的步骤（原来的 chain effect / select_card 等）' % tgt)
     lines.append('    } }')
-    lines.append('    # 不发动它的可选登场诱发：空块（spsummon_effect %s { }）或 pass' % ref_q)
+    lines.append('    # 不发动它的可选登场诱发：空块（spsummon %s { }）或 pass' % ref_q)
     lines.append('  }')
     lines.append('}')
     return '\n'.join(lines)
@@ -1423,10 +1479,10 @@ def check_legacy_flat(doc, *, text=None, line_map=None, card_db=None, snapshot=N
             if fallback:
                 ref = fallback
             suggestion = _suggest_macro_text(ref, action, pat.get('follow_base'), pat)
-            msg = '检测到旧平铺写法（%s）：%s 的 effect 内直接写了被效果特召的 %s 的登场触发窗口步骤；这种写法可由 spsummon_effect 表达，已硬拒。改写：把特召源自己的步骤留在宏外，在块内写 spsummon_effect %s { place … / chain %s { effect { … } } }；不发动可选登场诱发写空块/ pass。整个特召源效果也可用显式 select_card/place/effect_*/chain 写法（多目标/同时触发其他卡/对手选择等宏不可表达的情况仍走显式通用写法）' % (pat.get('step_op'), oname or ocid or pat.get('action_path'), pat.get('card') or ref, ref, ref)
+            msg = '检测到旧平铺写法（%s）：%s 的 effect 内直接写了被效果特召的 %s 的登场触发窗口步骤；这种写法可由 spsummon 表达，已硬拒。改写：把特召源自己的步骤留在宏外，在块内写 spsummon %s { place … / chain %s { effect { … } } }；不发动可选登场诱发写空块/ pass。整个特召源效果也可用显式 select_card/place/effect_*/chain 写法（多目标/同时触发其他卡/对手选择等宏不可表达的情况仍走显式通用写法）' % (pat.get('step_op'), oname or ocid or pat.get('action_path'), pat.get('card') or ref, ref, ref)
             err = _mkerr('spsummon_legacy_flat_rejected', msg, pat.get('step_path'),
                          line_map, text, suggestion=suggestion,
-                         legacy_code='spsummon_effect_required',
+                         legacy_code='spsummon_required',
                          proof=ev.get('proof'))
             if key not in seen:
                 seen.add(key)
@@ -1440,8 +1496,8 @@ def check_legacy_flat(doc, *, text=None, line_map=None, card_db=None, snapshot=N
                 ref = fallback or pat.get('card') or ('id:%s' % pat.get('card_id'))
                 suggestion = _suggest_macro_text(ref, action, pat.get('follow_base'), pat)
                 out['warnings'].append(_mkwarn(
-                    'spsummon_effect_preferred',
-                    '疑似旧平铺写法：%s 的 effect 内平铺了被效果特召的 %s 的登场触发窗口；无法在当前上下文证明它可由 spsummon_effect 表达（缺契约/快照），先用 spsummon_effect 更清晰：' % (oname or ocid or pat.get('action_path'), pat.get('card') or ref),
+                    'spsummon_preferred',
+                    '疑似旧平铺写法：%s 的 effect 内平铺了被效果特召的 %s 的登场触发窗口；无法在当前上下文证明它可由 spsummon 表达（缺契约/快照），先用 spsummon 更清晰：' % (oname or ocid or pat.get('action_path'), pat.get('card') or ref),
                     pat.get('step_path'), line_map, text, suggestion=suggestion))
         out['evidence'].append(ev)
     return out

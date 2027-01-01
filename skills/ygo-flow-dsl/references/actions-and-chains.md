@@ -22,12 +22,6 @@
 <!-- dsl-example: {} -->
 ```flow
 # ygo-flow-text/3.0
-auto {
-  select_card count=min
-  select_option index=0
-  select_effect_yn yes=true
-  select_yesno yes=true
-}
 
 activate 63166095                        # 闪刀起动-交闪
 effect {
@@ -48,13 +42,6 @@ end
 ```flow
 # ygo-flow-text/3.0
 # 起手（真实快照 explicit-sky20-idle）：交闪/强欲壶/抓锚/连刀/零衣
-auto {
-  select_card count=min
-  select_effect_yn yes=true
-  select_yesno yes=true
-  select_option index=0
-  select_position position=face_up_attack
-}
 activate 闪刀起动-交闪
 effect {
   select_card [闪刀机-大黄蜂浮游单元] count=1 zone=deck
@@ -77,18 +64,12 @@ end
 <!-- dsl-example: {} -->
 ```flow
 # ygo-flow-text/3.0
-auto {
-  select_card count=min
-  select_option index=0
-  select_effect_yn yes=true
-  select_yesno yes=true
-}
 
 activate 63166095                        # 闪刀起动-交闪
 chain 9726840 {                          # 连锁 闪刀起动-连刀
   effect {
     select_card card_id=34433770 count=1 zone=field   # 连刀：自己场上一张卡送墓（特召源自己的步骤，留在宏外）
-    spsummon_effect 90673288 {                       # 连刀：效果特殊召唤 闪刀姬-雫空（目标选择由宏吸收）
+    spsummon 90673288 {                       # 连刀：效果特殊召唤 闪刀姬-雫空（目标选择由宏吸收）
       place zone=monster column=5                    # 落位写在块内 place 步骤（不是 place= 参数）
     }
   }
@@ -104,7 +85,7 @@ end
 ### 2.1 `chain` 块里能写什么（硬规则）
 只允许：`cost { ... }`、嵌套的 `chain ... { ... }` / `opp chain ... { ... }`、`pass`、`effect { ... }`、平级 `place`；`return unknown` 写在产生未知的 `effect {}` 最后一行（不能裸写在 chain 直接层/文件顶层/phase 直接层：`text_scope_violation`）。不写 `resume`（手写渠道已停用）。
 
-- `chain 卡名 { }`（空块）合法且最简：只声明发动、不写显式结算步骤（`effect { }` 可省略，由引擎/默认链处理）；空块不是“不发动”。要声明不发动用 `chain_pass`，或在 `spsummon_effect` 宏里写空块/`pass`/`effect_no`。
+- `chain 卡名 { }`（空块）合法且最简：只声明发动、不写显式结算步骤（`effect { }` 可省略，由引擎/默认链处理）；空块不是“不发动”。要声明不发动用 `chain_pass`，或在 `spsummon` 宏里写空块/`pass`/`effect_no`。
 
 - 提示步骤（`option` / `select_card` / `effect_yes` / `effect_no` / `position` 等）**不能裸写在 chain 块内**，必须包进 `effect {}`（cost 步骤进 `cost {}`）。
 - 反例：`chain 灰流丽 { option 0 }` → `chain_unsupported_stmt`（提示“提示步骤请写 effect { … }”）。正例：`chain 灰流丽 { effect { option 0 } }`。
@@ -225,16 +206,16 @@ end
 | `resolution_incomplete`「第 N 个行动未结算完成」 | 只写了动作头/前半段 | 在对应 `effect {}` 或后续补完该行动的结算提示；或 `auto` 覆盖 |
 | `prompt_mismatch`「next step is for select_card, current prompt is select_idle」 | 上一个动作已结算完，多写了一步 | 把多出的步骤移进上一动作的 `effect {}`，或删除 |
 
-## 9. 效果特召宏 `spsummon_effect`（2027-01-01）
-`spsummon_effect <整数卡号|完整卡名> { ... }` 写在“触发效果特殊召唤的 `activate`/`chain` 的 `effect{}`”里（也允许其 if/while/branch 子块，或 chain 的 effect 内嵌套）。它是**编译期声明宏**：展开为现有 `select_card`/`place`/`effect_yes`/`effect_no`/`chain`，引擎零改。
+## 9. 效果特召宏 `spsummon`（2027-01-01）
+`spsummon <整数卡号|完整卡名> { ... }` 写在“触发效果特殊召唤的 `activate`/`chain` 的 `effect{}`”里（也允许其 if/while/branch 子块，或 chain 的 effect 内嵌套）。它是**编译期声明宏**：展开为现有 `select_card`/`place`/`effect_yes`/`effect_no`/`chain`，引擎零改。
 
 - 目标选择被吸收：引擎在当前快照确实问“效果特召目标 select_card”时，编译器合成 `select_card <卡>`；固定对象/单候选无 prompt 时不合成。
-- 落位：块内写普通 `place` 步骤（`place zone=monster column=5` / `place 0`）；**没有 `place=` 头部参数**（写了 `text_spsummon_effect_place_param_removed`）。引擎不问落位时忽略并 warning `spsummon_effect_place_unused`；引擎问但声明不合法 → 错误。
-- 登场诱发：空块 `{}` / `pass` = 不发动**可选**登场诱发（合成 `effect_no` / `chain_pass`；显式步骤先于文件顶部 `auto`，所以能压过 `auto select_effect_yn yes=true`）。要发动写 `chain <同一张被召唤卡> { effect { …它自己的结算步骤… } }`（引擎若问 yn 自动合成 `effect_yes`；若引擎问 select_chain 则合成 chain；若触发自动入链则只保留 effect_yes + 体内步骤）。强制诱发不能拒绝（空块不合成拒绝；其结算没覆盖会报 `spsummon_effect_trigger_unanswered` / `spsummon_effect_trigger_unresolved`）。
-- 块内只回答被召唤卡自己的窗口：特召源自己的 cost / 送墓 / 检索等步骤写在宏之外（外层 effect 或 chain effect 里、宏之前）。块顶只允许 `place` / `pass` / `effect_yes` / `effect_no` / `chain <目标卡>`；`chain` 的卡必须等于宏声明的卡（否则 `spsummon_effect_scope_violation`）。嵌套 `spsummon_effect` 只能写在 chain 的 effect 内。
+- 落位：块内写普通 `place` 步骤（`place zone=monster column=5` / `place 0`）；**没有 `place=` 头部参数**（写了 `text_spsummon_place_param_removed`）。引擎不问落位时忽略并 warning `spsummon_place_unused`；引擎问但声明不合法 → 错误。
+- 登场诱发：空块 `{}` / `pass` = 不发动**可选**登场诱发（合成 `effect_no` / `chain_pass`；显式步骤先于文件顶部 `auto`，所以能压过 `auto select_effect_yn yes=true`）。要发动写 `chain <同一张被召唤卡> { effect { …它自己的结算步骤… } }`（引擎若问 yn 自动合成 `effect_yes`；若引擎问 select_chain 则合成 chain；若触发自动入链则只保留 effect_yes + 体内步骤）。强制诱发不能拒绝（空块不合成拒绝；其结算没覆盖会报 `spsummon_trigger_unanswered` / `spsummon_trigger_unresolved`）。
+- 块内只回答被召唤卡自己的窗口：特召源自己的 cost / 送墓 / 检索等步骤写在宏之外（外层 effect 或 chain effect 里、宏之前）。块顶只允许 `place` / `pass` / `effect_yes` / `effect_no` / `chain <目标卡>`；`chain` 的卡必须等于宏声明的卡（否则 `spsummon_scope_violation`）。嵌套 `spsummon` 只能写在 chain 的 effect 内。
 - 同时触发其他卡 / 多目标 / 一次召多张 / 对手选择 / 泛用任意选卡：宏 v1 不适用，继续写显式 `select_card [..] count=N` + `place` + `effect_*/chain`（这是通用路径，不是旧写法兼容）。
-- 有界引擎引导：有当前快照时编译器用**同一个快照**逐个候选真实 dryrun（保守模式、最多 8 次/4s，`YGO_SPSUMMON_MAX_EXPANSION_ATTEMPTS`/`YGO_SPSUMMON_EXPANSION_BUDGET_MS`）；多个候选都被接受且实际作答不同 → `spsummon_effect_ambiguous`（写显式 effect_yes/effect_no 或删冲突 auto）。无快照只给静态预览（`spsummon_effect_static_preview`，verified=false），提交/安装报 `spsummon_effect_unverified`。
-- 旧平铺写法（特召源 effect 里直接写被召唤卡的目标 select_card/place + effect_*/chain A，且契约或引擎证明宏可表达）在 authoring 源硬拒 `spsummon_legacy_flat_rejected`（错误含行号/片段/`suggestion` 改写；`legacy_code=spsummon_effect_required`）；canonical 库 JSON 与 `library:` 资产不拒；多目标/foreign/对手选择不拒。没有 `YGO_SPSUMMON_REQUIRE_MACRO` 降级开关。
+- 有界引擎引导：有当前快照时编译器用**同一个快照**逐个候选真实 dryrun（保守模式、最多 8 次/4s，`YGO_SPSUMMON_MAX_EXPANSION_ATTEMPTS`/`YGO_SPSUMMON_EXPANSION_BUDGET_MS`）；多个候选都被接受且实际作答不同 → `spsummon_ambiguous`（写显式 effect_yes/effect_no 或删冲突 auto）。无快照只给静态预览（`spsummon_static_preview`，verified=false），提交/安装报 `spsummon_unverified`。
+- 旧平铺写法（特召源 effect 里直接写被召唤卡的目标 select_card/place + effect_*/chain A，且契约或引擎证明宏可表达）在 authoring 源硬拒 `spsummon_legacy_flat_rejected`（错误含行号/片段/`suggestion` 改写；`legacy_code=spsummon_required`）；canonical 库 JSON 与 `library:` 资产不拒；多目标/foreign/对手选择不拒。没有 `YGO_SPSUMMON_REQUIRE_MACRO` 降级开关。
 
 <!-- dsl-example: {} -->
 ```flow
@@ -242,7 +223,7 @@ end
 summon 26077387                        # 闪刀姬-零衣
 activate 26077387                      # 零衣效果：从额外卡组效果特殊召唤一只闪刀姬
 effect {
-  spsummon_effect 76072561 {           # 闪刀姬=零露（card_id 优先）
+  spsummon 76072561 {           # 闪刀姬=零露（card_id 优先）
     place zone=monster column=5
     chain 76072561 { effect { select_card [闪刀起动-交闪] } }   # 发动零露登场检索并写结算
   }
@@ -250,6 +231,6 @@ effect {
 end
 ```
 
-- 不发动可选登场诱发（例如为了保墓地魔法数）：`spsummon_effect 76072561 { }`。
-- 常见错误：`text_spsummon_missing_card`、`text_spsummon_effect_card_invalid`、`text_spsummon_effect_scope_denied`、`text_spsummon_effect_place_param_removed`、`text_spsummon_effect_contradiction`（pass 与 chain/effect_* 同写）、`spsummon_effect_target_not_offered`、`spsummon_effect_unmodeled_prompt`、`spsummon_effect_scope_violation`、`spsummon_effect_trigger_unavailable`、`spsummon_effect_unresolved`、`spsummon_effect_ambiguous`、`spsummon_effect_unverified`、`spsummon_legacy_flat_rejected`。
+- 不发动可选登场诱发（例如为了保墓地魔法数）：`spsummon 76072561 { }`。
+- 常见错误：`text_spsummon_missing_card`、`text_spsummon_card_invalid`、`text_spsummon_scope_denied`、`text_spsummon_place_param_removed`、`text_spsummon_contradiction`（pass 与 chain/effect_* 同写）、`spsummon_target_not_offered`、`spsummon_unmodeled_prompt`、`spsummon_scope_violation`、`spsummon_trigger_unavailable`、`spsummon_unresolved`、`spsummon_ambiguous`、`spsummon_unverified`、`spsummon_legacy_flat_rejected`。
 

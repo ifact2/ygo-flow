@@ -85,10 +85,10 @@ PRIMITIVE_OPS = set([
     "phase",
 ])
 
-# 2027-01-01 spsummon_effect declaration macro: a COMPILE-TIME temporary node.
+# 2027-01-01 spsummon declaration macro: a COMPILE-TIME temporary node.
 # It is expanded by flow_macro before validate/dryrun/install; the macro op must
 # never reach the runtime / validator / library (fail-closed).
-MACRO_OPS = frozenset(("spsummon_effect",))
+MACRO_OPS = frozenset()  # 2027-01-01: macro op renamed spsummon (collides with the primitive); flow_macro expands it by context before validate
 
 # 2027-01-01 phase-anchor primitive.  Logical anchor names are the six phase
 # groups; obs.phase (WindBot Duel.Phase.ToString() / fork phaseNameOf) uses
@@ -114,7 +114,11 @@ PHASE_SURFACES = {
     "Main2": ("select_idle",),
     "End": ("select_chain",),
 }
-PHASE_ANCHOR_FIELDS = ("op", "phase", "steps", "owner", "on_mismatch", "note")
+# 2027-01-01 instant phase semantics (user ruling): a phase step is a time
+# point ("switch to X"), not a container.  pre_steps = the chain to activate
+# BEFORE entering X (text: phase X { chain ... }); in-phase actions are plain
+# siblings after the declaration.  The old steps field is rejected.
+PHASE_ANCHOR_FIELDS = ("op", "phase", "pre_steps", "owner", "on_mismatch", "note")
 
 
 def phase_anchor_of_obs(phase):
@@ -168,7 +172,8 @@ OP_PROMPTS = {
     # 0.7.3.7: activate also answers select_chain (pre-written self-chain combos).
     "set_monster": ("select_idle",), "set_spell": ("select_idle",),
     "reposition": ("select_idle",), "battle": ("select_idle",),
-    "end": ("select_idle",), "activate": ("select_idle", "select_battle", "select_chain"),
+    "end": ("select_idle", "select_battle"),
+    "activate": ("select_idle", "select_battle", "select_chain"),
     "attack": ("select_battle",), "mp2": ("select_battle",),
     "end_battle": ("select_battle",),
     # 2027-01-01: the same select_card step answers the engine's toggle-loop
@@ -297,25 +302,26 @@ LLM_FLOW_HINT = (
     "不要写 schema/id/deck/description/when/require，不要 steps { } 包裹，不要 repeat/note=。flow 文件是纯计划模板，不能写 resume（裸 resume 或 resume { } 都报 text_resume_dynamic_only；续写只在提交 JSON 用 resume:true+entry 动态指定起点）。"
     "解析后自动补 schema、id（.flow 文件名作 id 优先，否则内容哈希）、deck（编译/安装时取当前 deck）；没有 when/require=无条件。"
     "安装/运行条件由经验脚本（exp_script）把关，flow 只写执行计划；步骤 when / if / while / branch 是执行期分支，不是安装条件。"
-    "可选 auto { ... } 机械应答默认：auto { select_card count=min names=[...]; select_option index=0; select_effect_yn yes=true; select_position position=face_up_attack; select_chain names=[...] }。"
+    "【auto 已移除·2027-01-01】flow 文件不写 auto（写了报 text_auto_removed）；机械默认由执行层无条件处理：select_card count=min / select_option index=0 / select_position position=face_up_attack / select_place 首个合法落位 / select_yesno、select_effect_yn 默认 yes。没写的 prompt 机械默认能答就答，不能答就中断；非机械决策必须写显式步骤。"
     "【哲学】flow=意图声明；经验脚本=可进化策略层（只在复盘 P6 修改、一局内版本恒定）；引擎=事实层。"
     "【参数省略族·2026-12-31】省略=按引擎唯一合法值/经验默认/机械默认；写了=显式断言（写错带行号报错）："
     "① select_card 的 count：引擎固定数量（min=max=1，通常 1）时省略（默认 1）；多选（min<max）才写 count=min|max|N（count=min 语义保留，省略=min）；写了 N 但 N 不在引擎 [min,max] 内 → step_no_legal_mapping 带行号（不再悄悄 clamp）。"
-    "② select_option/select_effect_yn/select_yesno 只有一个合法 offer（唯一 option，或只有 yes、无 no offer）→ 强制单 offer 自动结算（auto='forced_unique'），该提示本身不需要写步骤；写了 flow.auto 则该 auto 是断言，映射失败不回退到强制默认。"
-    "③ select_place / select_chain 窗口（己方回合以及有 active flow 的对方回合窗口）未写显式步骤时进入默认决策链：flow 显式步骤/auto/response/phase_policy > 置信度最高且经当前剩余 flow 真实编译验证的经验脚本默认（source=exp_default，事件带 flow_default_source/script/confidence/verified_by）> 机械默认（首个合法 place / 非 forced pass 或首个 forced；source=flow_auto，flow_default_source=mechanic）。compile/dryrun 与运行期同一条链。"
+    "② select_option/select_effect_yn/select_yesno 只有一个合法 offer（唯一 option，或只有 yes、无 no offer）→ 强制单 offer 自动结算（auto='forced_unique'），该提示本身不需要写步骤；多 offer 时按机械默认（option 0 / yn yes）处理。"
+    "③ select_place / select_chain 窗口（己方回合以及有 active flow 的对方回合窗口）未写显式步骤时进入默认决策链：flow 显式步骤/response/phase_policy > 置信度最高且经当前剩余 flow 真实编译验证的经验脚本默认（source=exp_default，事件带 flow_default_source/script/confidence/verified_by）> 机械默认（首个合法 place / 非 forced pass 或首个 forced；source=flow_auto，flow_default_source=mechanic）。compile/dryrun 与运行期同一条链。"
     "④ 卡名（card/card_id/names）保留：它是意图与断言，不要省略；省略只针对引擎已确定的数量/唯一答案/位置/连锁。省略绝不绕过逐行动结算完整性（activate/summon/spsummon 仍需结算完成证据）。"
-    "【效果特召宏·spsummon_effect·2027-01-01】效果特殊召唤“我知道召哪张卡”且被召唤卡有登场诱发时，在触发它的 activate/chain 的 effect{} 内写 spsummon_effect <card_id|完整卡名> { place … chain <同一张卡> { effect { …它自己的结算… } } }：目标选择被宏吸收、落位写块内普通 place 步骤（不写 place= 头部参数）；登场诱发的 DSL 语义是独立效果发动：chain <同一张卡> = 发动（隐含 yes），空块 {} / pass = 不发动（隐含 no）；不要写 effect_yes/effect_no，也不要在 auto 写该卡的 select_effect_yn/select_yesno——编译器/执行层自动适配引擎 yn 窗口并解决 auto 冲突（空块不会被 auto yes 激活，chain 不会被 auto no 拦住）；特召源自己的选卡/送墓步骤留在宏外、块内只回答被召唤卡的窗口；嵌套宏只能写在 chain 的 effect 内。有当前快照的 compile/dryrun 会用真实引擎有界展开（≤8 次/4s，同一快照）；无快照仅静态预览不能提交/安装（spsummon_effect_unverified）。旧平铺写法（特召源 effect 里平铺被召唤卡目标 select_card + effect_*/chain A，可被宏表达）会被硬拒 spsummon_legacy_flat_rejected，请按错误里的 suggestion 改写；同时触发其他卡/多目标/对手选择/泛用任意选卡不适用宏，仍写显式 select_card/place/effect_*/chain 通用写法。"
+    "【效果特召宏·spsummon·2027-01-01】效果特殊召唤“我知道召哪张卡”且被召唤卡有登场诱发时，在触发它的 activate/chain 的 effect{} 内写 spsummon <card_id|完整卡名> { place … chain <同一张卡> { effect { …它自己的结算… } } }：目标选择被宏吸收、落位写块内普通 place 步骤（不写 place= 头部参数）；登场诱发的 DSL 语义是独立效果发动：chain <同一张卡> = 发动（隐含 yes），空块 {} / pass = 不发动（隐含 no）；不要写 effect_yes/effect_no，也不要在 auto 写该卡的 select_effect_yn/select_yesno——编译器/执行层自动适配引擎 yn 窗口并解决 auto 冲突（空块不会被 auto yes 激活，chain 不会被 auto no 拦住）；特召源自己的选卡/送墓步骤留在宏外、块内只回答被召唤卡的窗口；嵌套宏只能写在 chain 的 effect 内。有当前快照的 compile/dryrun 会用真实引擎有界展开（≤8 次/4s，同一快照）；无快照仅静态预览不能提交/安装（spsummon_unverified）。旧平铺写法（特召源 effect 里平铺被召唤卡目标 select_card + effect_*/chain A，可被宏表达）会被硬拒 spsummon_legacy_flat_rejected，请按错误里的 suggestion 改写；同时触发其他卡/多目标/对手选择/泛用任意选卡不适用宏，仍写显式 select_card/place/effect_*/chain 通用写法。"
     "【行动块】header 后可跟同级 cost { } / chain 卡名 { ... } / effect { ... }（含决策步骤必须写；全自动可省略）；结算顺序=嵌套顺序（chain 内 effect 先结算，外层 effect 后）。"
     "chain 卡名 { ... } 是我方连锁（select_chain 的 chain offer）；opp chain 卡名 { ... } 是预期对手动作（编译 scope+opponent match；on_mismatch=skip|interrupt；对手 cost/effect 是假设，运行期不执行）。opp 只能加在动作头前。"
-    "【阶段锚定·2027-01-01】phase <name> { ... }（name=Draw/Standby/Main1/Battle/Main2/End，大小写不敏感，只能顶层语句序列；不能嵌进 if/while/branch/scope/chain/activate）是执行锚点不是安装条件；头不消耗 prompt，块内首步回答当前 prompt。匹配=我方回合+obs.phase 命中（Battle 覆盖 BattleStart/BattleStep/Damage/DamageCal/Battle）+当前 prompt 是该阶段决策面（Draw/Standby/End→select_chain；Main1/Main2→select_idle；Battle→select_battle/select_chain）；进入后块内步骤顺序执行。锚前中间 prompt 必须由前序块/auto/policy 覆盖，否则 phase_anchor_not_matched 中断→replan（不等待/不跳过）。"
-    "phase 块内带卡 chain（chain 卡名 { effect {...} }，非 chain_pass）或动作 op 才算已承诺结构；己方回合裸 chain 仍 single_step_flow 拒；空 phase 块 empty_phase_block 拒；phase 块内只有 pass/chain_pass/纯提示仍拒。锚定内带卡 chain 按逐行动结算（真实 dryrun 必须证明结算完成或合法未知截断；return unknown 写在产生未知的 chain 的 effect{} 内最后一行）。"
+    "【阶段语义·2027-01-01】phase <name>（Draw/Standby/Main1/Battle/Main2/End，大小写不敏感，只能顶层语句序列）是瞬时转阶段声明/时间点，不是容器：转入后要做的事写成 phase 之后的平级步骤；phase X 无块=只声明转阶段、不做任何事。phase X { ... } 花括号=转入 X 之前的连锁（pre_steps；只能写 chain/chain_pass/opp chain，阶段内行动请写平级，否则报 phase_pre_stmt_invalid）。执行=等待引擎 obs.phase 确认：Draw/Standby/Main1 由引擎自动；Battle/Main2/End 在允许的 select_idle/select_battle 用 battle/mp2/end offer 转入。当前已在 X 直接确认不报错；目标阶段已过报 phase_already_passed，不能从此处转入报 phase_transition_unavailable。等待期间的中间 select_chain 由机械 pass 处理、flow 保持 active（不会因等待而中断）。"
+    "phase 后的平级带卡 chain（chain 卡名 / chain 卡名 { effect {...} }）或动作 op（或 pre_steps 里的 chain）才算已承诺结构；没有 phase/end 锚的裸 chain 仍 single_step_flow 拒。链声明可省略花括号：chain 卡名（无块=只声明发动，不写显式结算步骤）、opp chain 卡名 同样可无块。行动停在结算提示仍按逐行动结算报 resolution_incomplete；return unknown 写在产生未知的 chain 的 effect{} 内最后一行。"
     "【对方回合响应 flow·2027-01-01】对方回合的实质决策（手坑/诱发/连锁响应）也必须用 flow 表达连锁栈："
     "写 chain 卡名 { effect { ... } }（要交的卡；可按连锁层写多个 chain 块），或 chain_pass（显式断言不连锁）。"
     "flow 写了的层依次执行，没写的后续连锁层自动机械 pass（不再额外询问）；flow 打完即止。只有 policy 明确 ask 的窗口才进 LLM；"
     "强制/唯一 offer 与只有 no 的窗口由确定性层直接回答。对方回合 authoring 是唯一允许顶层 chain 卡名 / chain_pass-only 短 flow 的场景"
     "（它们是显式的手坑/不连锁断言，不是纯提示回答）；己方回合的 single_step_flow 规则不变。"
-    "opp phase Battle { chain 卡名 { effect {...} } }（可选参数 on_mismatch=skip|interrupt 直接写在 { 前，如 opp phase Battle on_mismatch=interrupt { ... }；不要写方括号）匹配对方进入该阶段的时点（obs-diff phase_enter，对手回合；dryrun 驱动对方转阶段；on_mismatch 默认 skip）。示例：phase Draw { chain 绚岚之见神 { effect { option 0 return unknown } } }。phase 块内也不写 resume。"
-    "【chain 块合法内容】cost {} / effect {} / chain / opp chain / pass / 平级 place；return unknown 写在产生未知的 effect{} 最后一行（不能裸写在 chain 直接层/文件顶层/phase 直接层：text_scope_violation）。提示步骤（select_card/effect_yes/effect_no/option/position/place/announce 等）不能裸写在 chain 块内——必须包进 effect { ... }（cost 步骤写进 cost { ... }）；也不能写在顶层语句序列或 phase 块直接层，只能写在触发它的 action/chain 的 cost{}/effect{}（或这些块内的 if/while/branch）：文件头裸 select_card 会报 text_scope_violation（这是结算提示步骤，需要外层动作/结算作用域）。正例 chain 卡 { effect { option 0 } }；反例 chain 卡 { option 0 } 会报 chain_unsupported_stmt（chain 块内不支持 'option'…提示步骤请写 effect { … }），这时改语句位置而不是调括号；只有真的缺 } 才报 text_unbalanced；编译器不会自动补 }。"
+    "opp phase Battle { ... }（可选参数 on_mismatch=skip|interrupt 直接写在 { 前，如 opp phase Battle on_mismatch=interrupt { ... }；不要写方括号）同样是瞬时转阶段声明：头确认=对方回合 obs.phase 命中 Battle（不再依赖 phase_enter 事件）；花括号=对手进入该阶段前我方的连锁（在之前阶段的 select_chain 窗口执行）；平级步骤=对手进入后我们的行动。示例：phase Draw 换行 chain 绚岚之见神 { effect { option 0 return unknown } }；phase 花括号内也不写 resume。"
+    "【phase End / end·2027-01-01】phase End=进入结束阶段（瞬时）；end=回合真正结束（到对方回合），两者是独立步骤。只写 end（前面没有显式 phase End）=语法糖 [phase End, end]（编译器自动展开）。End 阶段行动写在 phase End 之后的平级步骤，最后写 end；只写 end 或不写 End 行动时，执行层对本回合 End 阶段己方 select_chain 机械 pass（end_declared_chain_pass，强制窗口取首个 forced）。end 不再接受花括号（旧 end { ... } 迁移为 phase End { ... } + end）；end 需要我方 End 阶段，否则报 end_not_in_end_phase。"
+    "【chain 块合法内容】cost {} / effect {} / chain / opp chain / pass / 平级 place；chain 卡名 无块=只声明发动（可省略花括号）；return unknown 写在产生未知的 effect{} 最后一行（不能裸写在 chain 直接层/文件顶层/phase 直接层：text_scope_violation）。提示步骤（select_card/effect_yes/effect_no/option/position/place/announce 等）不能裸写在 chain 块内——必须包进 effect { ... }（cost 步骤写进 cost { ... }）；也不能写在顶层语句序列或 phase 块直接层，只能写在触发它的 action/chain 的 cost{}/effect{}（或这些块内的 if/while/branch）：文件头裸 select_card 会报 text_scope_violation（这是结算提示步骤，需要外层动作/结算作用域）。正例 chain 卡 { effect { option 0 } }；反例 chain 卡 { option 0 } 会报 chain_unsupported_stmt（chain 块内不支持 'option'…提示步骤请写 effect { … }），这时改语句位置而不是调括号；只有真的缺 } 才报 text_unbalanced；编译器不会自动补 }。"
     "【逐行动最小结算】每个 activate/summon/spsummon 必须各自推进到结算完成（回到 select_idle/select_battle/duel_end）：用 follow/后续步骤或 auto 覆盖 select_card/option/effect_yes/no/position/place/chain 等结算提示；"
     "否则真实 dryrun 报 resolution_incomplete（带行号）。唯一合法提前结束是 return unknown（写在产生未知的行动 effect{}（或 cost{}）块内最后一条可执行语句；文件顶层/phase 直接层/chain 直接层写会报 text_scope_violation），且只有行动中已实际引入未知信息（抽卡身份/对方隐藏选择）才可截断；"
     "引入未知后运行期在下一结算提示给一次 flow_continue 续写机会。没有单独的 cut/exit op。"
@@ -350,10 +356,10 @@ FLOW_TOOL_HINT = (
     "写前先 flow_tool list/read 查看本局已有草稿并复用/增量修改（同一文件可反复 compile）；被打回重试或 fallback 后重新进入 authoring 时，沙箱里的旧草稿仍在，不要无视已有文件从零重写。"
     "路径只允许沙箱内相对 .json/.md/.flow，禁止 ../、绝对路径与盘符。"
     "【省略与默认链】select_card 省略 count = 引擎固定数量（多选写 count=min|max|N；写了但超出 [min,max] 带行号失败）；单卡糖：select_card 卡名 / select_card 76072561 等价于 select_card [卡名]/[76072561]（单卡可省列表，多卡/优先级必须写 [..]；带 = 等特殊字符的卡名要加双引号）；唯一 option / 只有 yes 的 effect_yn|yesno 自动结算、无需步骤（flow.auto 显式映射是断言不回退）；未写 place/己方 chain 时：经验脚本默认（经同一 dryrun 编译验证，source=exp_default）> 机械默认（source=flow_auto）；compile/dryrun 的 default_chain 字段列出每次接管的 script/confidence/verified_by/尝试次数。"
-    "【效果特召宏·spsummon_effect·2027-01-01】效果特殊召唤“我知道召哪张卡”且被召唤卡有登场诱发时，在触发它的 activate/chain 的 effect{} 内写 spsummon_effect <card_id|完整卡名> { place … chain <同一张卡> { effect { …它自己的结算… } } }：目标选择被宏吸收、落位写块内普通 place 步骤（不写 place= 头部参数）；登场诱发的 DSL 语义是独立效果发动：chain <同一张卡> = 发动（隐含 yes），空块 {} / pass = 不发动（隐含 no）；不要写 effect_yes/effect_no，也不要在 auto 写该卡的 select_effect_yn/select_yesno——编译器/执行层自动适配引擎 yn 窗口并解决 auto 冲突（空块不会被 auto yes 激活，chain 不会被 auto no 拦住）；特召源自己的选卡/送墓步骤留在宏外、块内只回答被召唤卡的窗口；嵌套宏只能写在 chain 的 effect 内。有当前快照的 compile/dryrun 会用真实引擎有界展开（≤8 次/4s，同一快照）；无快照仅静态预览不能提交/安装（spsummon_effect_unverified）。旧平铺写法（特召源 effect 里平铺被召唤卡目标 select_card + effect_*/chain A，可被宏表达）会被硬拒 spsummon_legacy_flat_rejected，请按错误里的 suggestion 改写；同时触发其他卡/多目标/对手选择/泛用任意选卡不适用宏，仍写显式 select_card/place/effect_*/chain 通用写法。"
+    "【效果特召宏·spsummon·2027-01-01】效果特殊召唤“我知道召哪张卡”且被召唤卡有登场诱发时，在触发它的 activate/chain 的 effect{} 内写 spsummon <card_id|完整卡名> { place … chain <同一张卡> { effect { …它自己的结算… } } }：目标选择被宏吸收、落位写块内普通 place 步骤（不写 place= 头部参数）；登场诱发的 DSL 语义是独立效果发动：chain <同一张卡> = 发动（隐含 yes），空块 {} / pass = 不发动（隐含 no）；不要写 effect_yes/effect_no，也不要在 auto 写该卡的 select_effect_yn/select_yesno——编译器/执行层自动适配引擎 yn 窗口并解决 auto 冲突（空块不会被 auto yes 激活，chain 不会被 auto no 拦住）；特召源自己的选卡/送墓步骤留在宏外、块内只回答被召唤卡的窗口；嵌套宏只能写在 chain 的 effect 内。有当前快照的 compile/dryrun 会用真实引擎有界展开（≤8 次/4s，同一快照）；无快照仅静态预览不能提交/安装（spsummon_unverified）。旧平铺写法（特召源 effect 里平铺被召唤卡目标 select_card + effect_*/chain A，可被宏表达）会被硬拒 spsummon_legacy_flat_rejected，请按错误里的 suggestion 改写；同时触发其他卡/多目标/对手选择/泛用任意选卡不适用宏，仍写显式 select_card/place/effect_*/chain 通用写法。"
     "【卡牌契约·2027-01-01】写卡前/遇到连锁卡可用 flow_tool card_info 查契约：{\"flow_tool\":{\"tool\":\"card_info\",\"card\":\"卡名\"}}（也接受 id 密码）；返回 cost 是否选卡、effect 结算会问的 select_card/option/yes-no 顺序与候选范围、触发时点、校准状态；authoring 提示会附当前卡组核心卡紧凑摘要。"
     "【留存 flow 只读+无注入】{\"flow_tool\":{\"tool\":\"library_list\"}} / {\"flow_tool\":{\"tool\":\"library_read\",\"ref\":\"library:<deck>/<id>\"}} 可读 app/flows 资产与当前 P6 库；执行留存 flow 必须显式提交 flow_file=\"library:<deck>\" 或 \"library:<deck>/<id>\"。"
-    "没有卡组默认 flow 的自动安装/注入：不写 chain/chain_pass 或 auto.select_chain 时己方 select_chain 窗口走机械默认（非 forced pass / 首个 forced），不会替你连锁；combo 要自己写 chain 并把连锁卡自己的结算选择写全（如交闪上连锁连刀：先写连刀自己送墓场上卡的 select_card，再用 spsummon_effect <闪刀姬卡号> { place … chain <同一卡号> { effect { ... } } } 写效果特召与被召唤卡触发结算；不发动其可选登场诱发用空块）。"
+    "没有卡组默认 flow 的自动安装/注入：不写 chain/chain_pass 时己方 select_chain 窗口走机械默认（非 forced pass / 首个 forced），不会替你连锁；combo 要自己写 chain 并把连锁卡自己的结算选择写全（如交闪上连锁连刀：先写连刀自己送墓场上卡的 select_card，再用 spsummon <闪刀姬卡号> { place … chain <同一卡号> { effect { ... } } } 写效果特召与被召唤卡触发结算；不发动其可选登场诱发用空块）。"
     "对方回合的 chain/chain_pass 必须写进 flow（对方回合窗口同样遵循 flow > policy/response/phase plan > 机械 pass/forced-first 的顺序；写了什么打什么，没写的层自动 pass）。"
     "【flow_tool·动态 entry】{\"flow_tool\":{\"tool\":\"compile\"|\"dryrun\"|\"install\",\"path\":\"xxx.flow\",\"resume\":true,\"entry\":\"activate 卡名#1\"}} 可预演同一模板的动态续写（模板文件本身不含 resume；手写 resume 文件会被拒 text_resume_dynamic_only）；结果带 resume_entry{entry_resolved,skeleton,skeleton_verified,evidence,suffix_verified}，错误带行号。write 仍用 from_library/library_ref 复制副本（库模板只读）；compile/dryrun 不写库；最终提交仍用 flow_file + resume/entry。"
     "【flow_tool·write 示例·from_library】{\"flow_tool\":{\"tool\":\"write\",\"path\":\"copy.flow\",\"from_library\":\"library:<deck>/<id>\"}}（不写 content：把库正文复制到沙箱，再只改缺失卡 1-2 步；别名 library_ref/copy/copy_from 同义；直接写 content 也可）。"
@@ -1147,7 +1153,37 @@ def _validate_place_step(step, w, errors):
                                  w, errors)
 
 
-def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False):
+def is_phase_pre_stmt(step):
+    """A pre-transition chain step: chain / chain_pass / opp chain."""
+    if not isinstance(step, dict):
+        return False
+    op = step.get("op")
+    if op in ("chain", "chain_pass"):
+        return True
+    if op == "scope":
+        inner = step.get("steps")
+        if (isinstance(inner, list) and inner and isinstance(inner[0], dict)
+                and inner[0].get("op") == "opponent"
+                and isinstance(inner[0].get("match"), dict)
+                and inner[0]["match"].get("kind") == "chain"):
+            return True
+    return False
+
+
+def _walk_phase_pre_steps(steps, where, ctx, errors, depth):
+    if not isinstance(steps, list):
+        errors.append(where + " must be a list")
+        return
+    for i, st in enumerate(steps):
+        if not is_phase_pre_stmt(st):
+            errors.append(
+                "%s[%d]: phase_pre_stmt_invalid: phase/end 花括号(pre_steps)只能写转入前连锁 "
+                "chain/chain_pass/opp chain；阶段内行动（activate/summon/select_card/...）"
+                "写到 phase/end 声明之后的平级步骤" % (where, i))
+    _walk_steps(steps, where, ctx, errors, depth)
+
+
+def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False, in_effect=False):
     if depth > MAX_DEPTH:
         errors.append(where + ": nesting deeper than %d" % MAX_DEPTH)
         return
@@ -1160,8 +1196,17 @@ def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False):
             errors.append(w + " must be an object")
             continue
         op = step.get("op")
-        if op in MACRO_OPS:
-            errors.append(w + ": spsummon_effect_unexpanded: 编译期宏 spsummon_effect 未展开"
+        if op == ("spsummon" + "_effect"):
+            errors.append(w + ": legacy_op_name: spsummon_effect 已改名为 spsummon"
+                          "（2027-01-01）：effect{{}} 内的效果特召宏写 spsummon <卡号|卡名> {{ ... }}，"
+                          "顶层 select_idle 特召也写 spsummon <卡>；旧名不再接受")
+            continue
+        # 2027-01-01 spsummon is both the effect{} macro and the top-level
+        # select_idle primitive.  Canonical docs for execution must contain the
+        # EXPANDED steps; an unexpanded spsummon inside an action's follow
+        # (effect/cost block) is still a compile-time macro and is rejected.
+        if op in MACRO_OPS or (op == "spsummon" and in_effect):
+            errors.append(w + ": spsummon_unexpanded: 编译期宏 spsummon 未展开"
                           "（内部错误：validate/install/runtime 只接受展开后的普通步骤）；"
                           "请先用有当前快照的 compile/dryrun 让 flow_macro 展开，"
                           "或改用显式 select_card/place/effect_*/chain 写法")
@@ -1215,18 +1260,23 @@ def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False):
                 errors.append(w + ".on_mismatch is only allowed for opp phase")
             if "note" in step and not isinstance(step.get("note"), str):
                 errors.append(w + ".note must be a string")
-            if not re.match(r"^steps\[\d+\]$", str(w or "")):
-                errors.append(w + ": phase_not_allowed_here: phase 块只能写在顶层语句序列"
-                                  "（首期不支持 if/while/branch/chain/activate/scope/opp 内嵌套）")
+            # 2027-01-01 instant phase: a declaration is a time point; it may
+            # appear inside control flow (end inside an if branch sugar-expands
+            # to phase End + end), so no top-level-only restriction.
+            if "steps" in step:
+                errors.append(w + ".steps: phase_legacy_steps: 旧 phase 容器 steps 字段已移除"
+                                  "（2027-01-01 瞬时语义）：phase 本身只是转入声明，"
+                                  "阶段内行动写到与 phase 平级的后续步骤；花括号改名为 pre_steps"
+                                  "（转入前连锁）。请手工迁移旧 canonical（旧 phase 块容器字段已移除）")
             ctx["n"] = ctx.get("n", 0) + 1
             if ctx["n"] > MAX_STEPS:
                 errors.append(w + ": more than %d steps" % MAX_STEPS)
-            _steps = step.get("steps")
-            if not isinstance(_steps, list) or not _steps:
-                errors.append(w + ".steps: empty_phase_block: phase 块不能为空"
-                                  "（至少写一条可执行语句；只有 chain_pass/纯提示仍会被 plan_shape 拒绝）")
-            else:
-                _walk_steps(_steps, w + ".steps", ctx, errors, depth + 1)
+            _pre = step.get("pre_steps")
+            if _pre is not None:
+                if not isinstance(_pre, list) or not _pre:
+                    errors.append(w + ".pre_steps must be a non-empty list of pre-transition chain steps")
+                else:
+                    _walk_phase_pre_steps(_pre, w + ".pre_steps", ctx, errors, depth + 1)
             continue
         if op == "scope":
             for k in step:
@@ -1239,14 +1289,15 @@ def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False):
                 errors.append(w + ".steps must be a non-empty list")
             else:
                 _walk_steps(step.get("steps"), w + ".steps", ctx, errors, depth + 1,
-                            allow_opponent=True)
+                            allow_opponent=True, in_effect=in_effect)
             continue
         if op in CONTROL_OPS:
             if op == "if":
                 _validate_when(step.get("when"), w + ".when", errors)
                 for key in ("then", "else"):
                     if key in step:
-                        _walk_steps(step.get(key), w + "." + key, ctx, errors, depth + 1)
+                        _walk_steps(step.get(key), w + "." + key, ctx, errors, depth + 1,
+                                    in_effect=in_effect)
                 if "then" not in step:
                     errors.append(w + ": if needs a then branch")
             elif op == "while":
@@ -1256,12 +1307,14 @@ def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False):
                 if not isinstance(step.get("max_iters"), int) or isinstance(step.get("max_iters"), bool) \
                         or not (1 <= step.get("max_iters", 0) <= MAX_LOOP):
                     errors.append(w + ": while needs max_iters 1..%d" % MAX_LOOP)
-                _walk_steps(step.get("steps"), w + ".steps", ctx, errors, depth + 1)
+                _walk_steps(step.get("steps"), w + ".steps", ctx, errors, depth + 1,
+                            in_effect=in_effect)
             elif op == "repeat":
                 if not isinstance(step.get("times"), int) or isinstance(step.get("times"), bool) \
                         or not (1 <= step.get("times", 0) <= MAX_LOOP):
                     errors.append(w + ": repeat needs times 1..%d" % MAX_LOOP)
-                _walk_steps(step.get("steps"), w + ".steps", ctx, errors, depth + 1)
+                _walk_steps(step.get("steps"), w + ".steps", ctx, errors, depth + 1,
+                            in_effect=in_effect)
             elif op == "branch":
                 cases = step.get("cases")
                 if not isinstance(cases, list) or not cases:
@@ -1276,12 +1329,14 @@ def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False):
                         if not isinstance(case.get("steps"), list) or not case.get("steps"):
                             errors.append(w + ".cases[%d].steps must be a non-empty list" % ci)
                         else:
-                            _walk_steps(case.get("steps"), "%s.cases[%d].steps" % (w, ci), ctx, errors, depth + 1)
+                            _walk_steps(case.get("steps"), "%s.cases[%d].steps" % (w, ci),
+                                        ctx, errors, depth + 1, in_effect=in_effect)
                 if "default" in step:
                     if not isinstance(step.get("default"), list):
                         errors.append(w + ".default must be a list")
                     else:
-                        _walk_steps(step.get("default"), w + ".default", ctx, errors, depth + 1)
+                        _walk_steps(step.get("default"), w + ".default", ctx, errors,
+                                    depth + 1, in_effect=in_effect)
             else:  # normalize = explicit join/归一化 marker (no-op at runtime)
                 for k in step:
                     if k not in ("op", "note", "flow_id", "anchor"):
@@ -1395,7 +1450,8 @@ def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False):
             if not isinstance(step.get("follow"), list) or not step.get("follow"):
                 errors.append(w + ".follow must be a non-empty list of steps")
             else:
-                _walk_steps(step.get("follow"), w + ".follow", ctx, errors, depth + 1)
+                _walk_steps(step.get("follow"), w + ".follow", ctx, errors, depth + 1,
+                            in_effect=True)
 
 
 def _validate_auto(auto, errors):
@@ -1718,7 +1774,12 @@ def validate_resolution_completeness(doc, errors):
     if not isinstance(doc, dict):
         return
     auto = doc.get("auto") if isinstance(doc.get("auto"), dict) else {}
-    auto_cov = any(k in auto for k in AUTO_PROMPTS)
+    # 2027-01-01 flow.auto removed: the mechanical defaults are unconditional
+    # (select_card count=min / option 0 / position face_up_attack / yn yes /
+    # select_place first legal), so every resolution prompt always has a
+    # deterministic fallback.  Static completeness therefore no longer demands
+    # a written follow step; the real-engine dryrun remains the authority.
+    auto_cov = True
     flow_fb = _resolution_fallback_declared(doc)
 
     def _cover(step):
@@ -1752,7 +1813,7 @@ def validate_resolution_completeness(doc, errors):
             elif op == "scope":
                 walk(step.get("steps"), w + ".steps")
             elif op == "phase":
-                walk(step.get("steps"), w + ".steps")
+                walk(step.get("pre_steps"), w + ".pre_steps")
             elif op in ("while", "repeat"):
                 walk(step.get("steps"), w + ".steps")
             elif op == "branch":
@@ -1805,40 +1866,53 @@ def plan_shape(doc, opponent_response=False):
     def walk(steps, where, in_phase=False):
         if not isinstance(steps, list):
             return
+        # 2027-01-01 instant phase semantics: a phase/end declaration anchors
+        # the PLAIN SIBLING steps that follow it (until the next declaration).
+        # A card chain under that anchor (or in the pre-transition chain
+        # pre_steps) is a committed structure.  A bare chain at the very start
+        # of an own-turn flow (no anchor) stays trivial.
+        anchored = bool(in_phase)
         for i, step in enumerate(steps):
             if not isinstance(step, dict):
                 continue
             w = "%s[%d]" % (where, i)
             op = step.get("op")
             if op in PRIMITIVE_OPS:
-                prims.append({"path": w, "op": op, "in_phase": bool(in_phase)})
-            # 2027-01-01: a card chain (not chain_pass / a bare chain) inside a
-            # phase-anchor block is a committed structure.  A top-level bare
-            # chain (no phase anchor) stays trivial for own-turn flows, as does
-            # a phase block that only holds chain_pass / prompt-answer steps.
-            # Opponent-response authoring (opponent_response=True) may also
-            # commit a top-level chain: playing a handtrap IS the decision.
+                prims.append({"path": w, "op": op, "in_phase": bool(anchored)})
+            # 2027-01-01: a card chain (not chain_pass / a bare chain) under a
+            # phase/end declaration is a committed structure.  A top-level bare
+            # chain with no preceding phase anchor stays trivial for own-turn
+            # flows.  Opponent-response authoring (opponent_response=True) may
+            # also commit a top-level chain: playing a handtrap IS the decision.
             if op == "chain" and _chain_has_card(step):
-                if in_phase:
+                if anchored:
                     phase_chains.append(w)
-                elif opponent_response:
+                elif opponent_response and not in_phase:
                     response_chains.append(w)
             if isinstance(step.get("follow"), list):
-                walk(step.get("follow"), w + ".follow", in_phase)
+                walk(step.get("follow"), w + ".follow", anchored)
             if op == "if":
-                walk(step.get("then"), w + ".then", in_phase)
-                walk(step.get("else"), w + ".else", in_phase)
+                walk(step.get("then"), w + ".then", anchored)
+                walk(step.get("else"), w + ".else", anchored)
             elif op == "scope":
-                walk(step.get("steps"), w + ".steps", in_phase)
+                walk(step.get("steps"), w + ".steps", anchored)
             elif op == "phase":
-                walk(step.get("steps"), w + ".steps", True)
+                # pre-transition chains are phase-anchored; siblings after the
+                # declaration are anchored by the loop state below.
+                walk(step.get("pre_steps"), w + ".pre_steps", True)
+                anchored = True
+            elif op == "end":
+                # `end` = the turn really ends (to the opponent's turn); the
+                # sugar-expanded phase End before it anchors the End-phase
+                # steps that precede it.
+                anchored = True
             elif op in ("while", "repeat"):
-                walk(step.get("steps"), w + ".steps", in_phase)
+                walk(step.get("steps"), w + ".steps", anchored)
             elif op == "branch":
                 for ci, case in enumerate(step.get("cases") or []):
                     if isinstance(case, dict):
-                        walk(case.get("steps"), "%s.cases[%d].steps" % (w, ci), in_phase)
-                walk(step.get("default"), w + ".default", in_phase)
+                        walk(case.get("steps"), "%s.cases[%d].steps" % (w, ci), anchored)
+                walk(step.get("default"), w + ".default", anchored)
 
     walk(doc.get("steps"), "steps", False)
     has_action = any(p["op"] in COMMITTED_ACTION_OPS for p in prims)
@@ -1884,8 +1958,8 @@ def validate_plan_meaning(doc, errors, allow_short=False, allow_chain_only=False
         shape["first_path"] + ".op: 单步/纯提示 flow 不合法 (single_step_flow)：" + why +
         "；提交的 flow 必须至少推进一个完整动作到结算完成（activate/summon/spsummon 等动作 op，"
         "配 follow/后续结算步骤）。只回答当前 prompt 的单步 flow 会被拒绝。"
-        "phase 块内只有 chain 卡名 { effect {...} } 或动作 op 才算已承诺结构；"
-        "phase 块内只有 chain_pass/纯提示步骤、或没有 phase 锚的裸 chain 仍是 trivial。"
+        "phase/end 声明后的平级步骤（或转入前 pre_steps 花括号）里的 chain 卡名 { effect {...} } "
+        "或动作 op 才算已承诺结构；没有 phase 锚的裸 chain 仍是 trivial。"
         "未知截断续写/中断后重规划在当前结算提示提交短 flow 的唯一合法路径：真实引擎 dryrun "
         "证明它把中断的动作推进到结算完成（回到 select_idle/select_battle/duel_end，或再次合法未知截断）。")
     return shape
@@ -1938,7 +2012,11 @@ def validate_flow(doc, deck=None, card_db=None, deck_ids=None, strict_completene
         errors.extend(slot_placeholder_errors(doc))
     except Exception as exc:
         errors.append("meta validation exception: " + type(exc).__name__)
-    _validate_auto(doc.get("auto"), errors)
+    if doc.get("auto") not in (None, {}):
+        errors.append("auto_removed: flow.auto 已移除（2027-01-01）：机械默认由执行层无条件处理"
+                      "（select_card count=min / select_option index=0 / select_position "
+                      "face_up_attack / select_place 首个合法落位 / select_yesno、select_effect_yn 默认 yes）；"
+                      "非机械决策请写显式步骤或 chain")
     if doc.get("response") is not None:
         errors.extend(response_plan_errors(doc.get("response"), "response"))
     if doc.get("phase_policy") is not None:
@@ -2354,15 +2432,52 @@ def step_card_identity(step):
     return out
 
 
+def expand_end_sugar(doc):
+    """2027-01-01 phase End / end split (user ruling).
+
+    `phase End` = instant transition INTO End Phase.  `end` = the turn really
+    ends (to the opponent's turn).  A bare `end` WITHOUT a preceding explicit
+    `phase End` in the same top-level sequence is sugar for
+    [phase End, end] and is expanded here (compiler expansion).  An explicit
+    `phase End` followed by End-phase actions and then `end` stays as written.
+    Idempotent; only top-level sequences can carry phase declarations.
+    """
+    if not isinstance(doc, dict):
+        return doc
+    steps = doc.get("steps")
+    if not isinstance(steps, list):
+        return doc
+    _ctx = None
+    i = 0
+    while i < len(steps):
+        st = steps[i]
+        if isinstance(st, dict):
+            if st.get("op") == "phase" and (st.get("owner") or "you") == "you":
+                _ctx = st.get("phase")
+            elif st.get("op") == "end":
+                if _ctx != "End":
+                    steps.insert(i, {"op": "phase", "phase": "End"})
+                    _ctx = "End"
+                    i += 1
+        i += 1
+    return doc
+
+
 def new_state(doc, source="manual"):
+    # 2027-01-01 phase End / end sugar: the runtime state always holds the
+    # canonical [phase End, end] pair, so a bare `end` passed directly through
+    # the set_flow API / internal install cannot bypass the End declaration.
+    _steps = copy.deepcopy(doc.get("steps") or [])
+    _tmp = {"steps": _steps}
+    expand_end_sugar(_tmp)
+    _steps = _tmp["steps"]
     return {"schema": SCHEMA, "flow_id": doc.get("id"), "deck": doc.get("deck"),
             "description": doc.get("description") or "",
             "when": copy.deepcopy(doc.get("when") or {}),
             "require": copy.deepcopy(doc.get("require") or {}),
-            "auto": copy.deepcopy(doc.get("auto") or {}),
             "response": copy.deepcopy(doc.get("response")),
             "phase_policy": copy.deepcopy(doc.get("phase_policy")),
-            "stack": [{"k": "seq", "steps": copy.deepcopy(doc.get("steps") or []), "i": 0}],
+            "stack": [{"k": "seq", "steps": _steps, "i": 0}],
             "source": source, "steps_executed": 0, "auto_executed": 0,
             "interrupts": 0, "replans": 0, "last_interrupt": None}
 
@@ -2403,16 +2518,25 @@ def remaining_doc(state):
                 tail = tail + [{"op": "scope", "steps": rem,
                                 "on_mismatch": f.get("on_mismatch") or "skip"}]
         elif k == "phase":
-            # An entered phase frame's remaining steps execute as a plain
-            # sequence from the current prompt (the anchor already matched).
-            tail = tail + rem
+            # 2027-01-01 instant phase: a frame still open has either remaining
+            # pre-transition chain steps (pre=True) or is waiting for the
+            # engine to reach the declared phase.  Rebuild the phase step so a
+            # default-chain dryrun sees the same declaration + siblings.
+            if f.get("confirmed"):
+                pass
+            else:
+                _ps = {"op": "phase", "phase": f.get("phase")}
+                if (f.get("owner") or "you") == "opponent":
+                    _ps["owner"] = "opponent"
+                if f.get("pre") and rem:
+                    _ps["pre_steps"] = rem
+                tail = [_ps] + tail
         elif k == "seq":
             tail = tail + rem
         else:
             return None
     doc = {"schema": SCHEMA, "id": state.get("flow_id") or "runtime-remaining",
-           "deck": state.get("deck") or "", "steps": tail,
-           "auto": copy.deepcopy(state.get("auto") or {})}
+           "deck": state.get("deck") or "", "steps": tail}
     if state.get("response") is not None:
         doc["response"] = copy.deepcopy(state.get("response"))
     if state.get("phase_policy") is not None:
@@ -2649,20 +2773,26 @@ def _mark_opp_seen(state, ev):
 
 
 def current_phase_anchor(state):
-    """Innermost phase-anchor frame when the NEXT step is a direct member of it.
+    """Active phase-anchor context for the next step (2027-01-01 instant).
 
-    2027-01-01: a phase frame is only "active" while it is the top frame; once
-    a step's follow/seq frame is pushed, nested chain steps are not the
-    phase-anchored commitment themselves (they ride on the action they follow).
+    * a phase frame while its pre-transition chain / transition is still in
+      progress (top frame k == "phase");
+    * the phase/end declaration of the enclosing top-level sequence
+      (frame["phase_anchor"]) for the PLAIN SIBLING steps that follow it.
     """
     st = (state or {}).get("stack") or []
-    if st and st[-1].get("k") == "phase":
-        return st[-1]
+    if not st:
+        return None
+    top = st[-1]
+    if top.get("k") == "phase":
+        return top
+    if top.get("k") == "seq" and isinstance(top.get("phase_anchor"), dict):
+        return top.get("phase_anchor")
     return None
 
 
 def phase_anchor_active_for(state, obs):
-    """Top phase frame when its owner/phase still matches this observation."""
+    """Top phase context when its owner/phase still matches this observation."""
     f = current_phase_anchor(state)
     if not f:
         return None
@@ -2676,62 +2806,177 @@ def phase_anchor_active_for(state, obs):
     return f
 
 
-def _phase_anchor_match(step, obs, prompt, opp_actions, state):
-    """(matched?, detail) for a phase-anchor step at the current decision.
+# Turn order of the six logical phases (instant phase declarations may only
+# move forward; the engine drives the actual transition).
+_PHASE_RANK = {"Draw": 0, "Standby": 1, "Main1": 2, "Battle": 3, "Main2": 4,
+               "End": 5}
+# Phase transition performed by a select_idle / select_battle offer.  Automatic
+# transitions (Draw/Standby/Main1) are driven by the engine and only waited for.
+_PHASE_TRANSITION_OP = {"Battle": "battle", "Main2": "mp2", "End": "end"}
+_PHASE_TRANSITION_PROMPTS = {
+    "Battle": ("select_idle",),
+    "Main2": ("select_battle",),
+    "End": ("select_idle", "select_battle"),
+}
 
-    * own phase: obs.turn_player == you, obs.phase maps to the anchor name, and
-      the current prompt is that phase's decision surface (strict order — an
-      intermediate prompt must be covered by a prior block/auto/policy, else
-      the caller replans).
-    * opp phase: an unseen opponent phase_enter event (obs diff from the
-      previous observation) for the anchor name; consumed once like opp chain.
+
+def phase_step_status(step, obs, prompt, opp_actions=None, state=None):
+    """(status, detail, transition_op) of an instant phase declaration.
+
+    status: confirm (we are in the declared phase) | transition (the current
+    prompt carries the engine offer that switches to the phase) | wait (an
+    intermediate prompt of the current phase; the flow stays installed and the
+    normal layers answer it) | error (the phase is already passed / cannot be
+    reached from here).  There is no prompt-surface requirement on confirm:
+    `phase X` simply means "now in X".
     """
     name = step.get("phase")
     owner = step.get("owner") or "you"
     obs = obs if isinstance(obs, dict) else {}
+    tp = str(obs.get("turn_player") or "")
+    cur = phase_anchor_of_obs(obs.get("phase"))
+    raw = obs.get("phase")
     if owner == "opponent":
-        if str(obs.get("turn_player") or "") != "opponent":
-            return False, ""
-        events = opponent_action_events(obs=obs, explicit=opp_actions)
-        seen = set((state or {}).get("_opp_seen") or [])
-        for ev in events:
-            if not isinstance(ev, dict) or ev.get("kind") != "phase_enter":
-                continue
-            eid = str(ev.get("id") or "")
-            if eid and eid in seen:
-                continue
-            if ev.get("anchor") != name and phase_anchor_of_obs(ev.get("phase")) != name:
-                continue
-            if eid:
-                _mark_opp_seen(state, ev)
-            state["last_opponent_match"] = {
-                k: ev.get(k) for k in ("id", "kind", "phase", "anchor", "source")
-                if ev.get(k) is not None}
-            return True, "opponent entered %s (obs.phase=%s)" % (name, ev.get("phase"))
-        return False, ""
-    if str(obs.get("turn_player") or "") != "you":
-        return False, ""
-    if phase_anchor_of_obs(obs.get("phase")) != name:
-        return False, ""
-    if prompt is not None and prompt not in (PHASE_SURFACES.get(name) or ()):
-        return False, ""
-    return True, "phase %s (obs.phase=%s, prompt=%s)" % (name, obs.get("phase"), prompt)
+        if tp != "opponent":
+            return ("error", "phase_owner_mismatch: opp phase %s 需要对手回合"
+                    "（当前 turn_player=%s, obs.phase=%s）" % (name, tp or "?", raw), None)
+        if cur == name:
+            return ("confirm", "opponent entered %s (obs.phase=%s, prompt=%s)"
+                    % (name, raw, prompt), None)
+        if cur is not None and _PHASE_RANK.get(cur, -1) > _PHASE_RANK.get(name, -1):
+            return ("error", "phase_already_passed: 对手的 %s 已过（当前 %s）"
+                    % (name, cur), None)
+        return ("wait", "等待对手进入 %s（当前 obs.phase=%s, prompt=%s）"
+                % (name, raw, prompt), None)
+    if tp != "you":
+        return ("error", "phase_not_own_turn: phase %s 只能在我方回合确认/转入"
+                "（当前 turn_player=%s, obs.phase=%s）" % (name, tp or "?", raw), None)
+    if cur == name:
+        return ("confirm", "phase %s (obs.phase=%s, prompt=%s)"
+                % (name, raw, prompt), None)
+    if cur is None:
+        return ("wait", "等待引擎确认阶段 %s（当前 obs.phase=%s 未知）" % (name, raw), None)
+    if _PHASE_RANK.get(cur, -1) > _PHASE_RANK.get(name, -1):
+        return ("error", "phase_already_passed: 目标阶段 %s 已过（当前 %s，prompt=%s）；"
+                "阶段只能向前转" % (name, cur, prompt), None)
+    if name in ("Draw", "Standby", "Main1"):
+        # Engine-driven automatic transitions (turn start -> Draw -> Standby ->
+        # Main1): wait until obs.phase reaches the declaration.
+        return ("wait", "等待引擎转入 %s（当前 %s, prompt=%s）"
+                % (name, cur, prompt), None)
+    if name == "Main2" and cur != "Battle":
+        return ("error", "phase_transition_unavailable: 不能从 %s 直接转入 Main2"
+                "（先写 battle 打完整场战斗/用 end_battle 到 select_battle，"
+                "再 phase Main2 选择 mp2 offer；或直接 end）" % cur, None)
+    if name in ("Battle", "End") and cur in ("Draw", "Standby"):
+        return ("wait", "等待引擎自动经过 Main1 后转入 %s（当前 %s, prompt=%s）"
+                % (name, cur, prompt), None)
+    _op = _PHASE_TRANSITION_OP.get(name)
+    if prompt in (_PHASE_TRANSITION_PROMPTS.get(name) or ()):
+        return ("transition", "phase %s 转入动作：%s offer（当前 %s, prompt=%s）"
+                % (name, _op, cur, prompt), _op)
+    return ("wait", "等待 %s 的转阶段 prompt（当前 %s, prompt=%s；本提示由现有层处理）"
+            % (name, cur, prompt), _op)
+
+
+def _note_phase_event(state, frame, obs, prompt, detail):
+    try:
+        state.setdefault("_phase_anchor_events", []).append({
+            "phase": frame.get("phase"),
+            "owner": frame.get("owner") or "you",
+            "obs_phase": (obs or {}).get("phase"),
+            "turn_player": (obs or {}).get("turn_player"),
+            "prompt": prompt, "detail": detail or ""})
+    except Exception:
+        pass
+
+
+def _phase_confirm_frame(state, st, f, obs, prompt, detail):
+    """Pop a confirmed phase frame and anchor its following siblings."""
+    st.pop()
+    parent = st[-1] if st else None
+    if isinstance(parent, dict) and parent.get("k") == "seq":
+        parent["phase_anchor"] = {"phase": f.get("phase"),
+                                  "owner": f.get("owner") or "you"}
+    if (f.get("phase") == "End" and (f.get("owner") or "you") == "you"):
+        # 2027-01-01: entering End Phase is the moment that declares "no
+        # End-phase chain by default"; the manager marks end_declared_turn.
+        try:
+            state["_end_phase_entered"] = {"turn": (obs or {}).get("turn"),
+                                           "at": prompt}
+        except Exception:
+            pass
+    _note_phase_event(state, f, obs, prompt, detail)
 
 
 def peek(state, obs, prompt=None, opp_actions=None):
     """Resolve control nodes and return the next primitive step (or None).
 
-    2027-01-01: `prompt`/`opp_actions` let a phase anchor decide whether THIS
-    decision is its phase surface (or the opponent's phase_enter time point).
-    An unanchored phase step is returned as-is (the caller then auto/policy/^
-    interrupt -> replan).  The anchor is matched once when entering the block;
-    its steps then execute in order without re-checking the phase.
+    2027-01-01 instant phase semantics: a phase step opens a phase frame.
+    The frame first runs the pre-transition chain (pre_steps, text braces =
+    "what to do BEFORE entering X"), then waits for the engine to be in the
+    declared phase (obs.phase).  If the current prompt carries the engine
+    transition offer (battle/mp2/end) the original phase step is returned with
+    _phase_transition so try_execute can play that offer.  While the phase is
+    not reached the step is returned with _phase_wait and the caller keeps the
+    flow installed, letting the normal layers answer the intermediate prompt.
+    On confirmation the frame pops and anchors its plain siblings.
     """
     st = state.get("stack") or []
     limit = 0
     while st and limit < 5000:
         limit += 1
         f = st[-1]
+        if f.get("k") == "phase":
+            if f.get("pre"):
+                if f.get("i", 0) >= len(f.get("steps") or []):
+                    f["pre"] = False
+            if not f.get("pre"):
+                if f.get("confirmed"):
+                    _phase_confirm_frame(state, st, f, obs, prompt,
+                                         f.get("detail") or "phase confirmed")
+                    continue
+                _pstep = f.get("step") if isinstance(f.get("step"), dict) else {}
+                if f.get("transitioned"):
+                    # Transition offer already played: wait for the engine to
+                    # confirm the phase (obs.phase).  Do not play it again and do
+                    # not run the following siblings early.
+                    for _mk in ("_phase_wait", "_phase_transition", "_phase_error",
+                                "_phase_reason", "_phase_detail"):
+                        _pstep.pop(_mk, None)
+                    _status2, _detail2, _trans2 = phase_step_status(
+                        _pstep, obs, prompt, opp_actions, state)
+                    if _status2 == "confirm":
+                        f["detail"] = _detail2
+                        _phase_confirm_frame(state, st, f, obs, prompt, _detail2)
+                        continue
+                    _pstep["_phase_wait"] = True
+                    _pstep["_phase_detail"] = "等待引擎确认进入 %s（当前 obs.phase=%s, prompt=%s）" % (
+                        f.get("phase"), (obs or {}).get("phase"), prompt)
+                    return _pstep
+                # Clear markers left by an earlier peek on the same step object.
+                for _mk in ("_phase_wait", "_phase_transition", "_phase_error",
+                            "_phase_reason", "_phase_detail"):
+                    _pstep.pop(_mk, None)
+                _status, _detail, _trans = phase_step_status(
+                    _pstep, obs, prompt, opp_actions, state)
+                f["detail"] = _detail
+                if _status == "confirm":
+                    _phase_confirm_frame(state, st, f, obs, prompt, _detail)
+                    continue
+                if _status == "transition":
+                    _pstep["_phase_transition"] = _trans
+                    _pstep["_phase_detail"] = _detail
+                    return _pstep
+                if _status == "wait":
+                    _pstep["_phase_wait"] = True
+                    _pstep["_phase_detail"] = _detail
+                    return _pstep
+                _pstep["_phase_error"] = _detail
+                _pstep["_phase_reason"] = (str(_detail).split(":", 1)[0]
+                                           if ":" in str(_detail)
+                                           else "phase_transition_unavailable")
+                return _pstep
         if f.get("k") == "loop":
             if f.get("i", 0) == 0 and not f.get("cond_checked"):
                 if f.get("when") and not check_when(f.get("when"), obs):
@@ -2752,24 +2997,61 @@ def peek(state, obs, prompt=None, opp_actions=None):
         step = f["steps"][f["i"]]
         op = step.get("op")
         if op == "phase":
-            _ok, _pd = _phase_anchor_match(step, obs, prompt, opp_actions, state)
-            if not _ok:
-                return step
+            # 2027-01-01 instant phase: pre_steps may only run BEFORE the
+            # transition.  If the engine is already in the declared phase (or
+            # past it), the pre-transition window is gone -> located error
+            # instead of silently running the chain inside the phase.
+            _pre = step.get("pre_steps")
+            if _pre:
+                _nm = step.get("phase")
+                _ow = step.get("owner") or "you"
+                _cur = phase_anchor_of_obs((obs or {}).get("phase"))
+                _tp = str((obs or {}).get("turn_player") or "")
+                _missed = False
+                if _ow == "opponent":
+                    _missed = bool(_cur == _nm or (_cur and _PHASE_RANK.get(_cur, -1)
+                                                   > _PHASE_RANK.get(_nm, -1)))
+                else:
+                    _missed = bool(_tp != "you" or (_cur and _PHASE_RANK.get(_cur, -1)
+                                                    >= _PHASE_RANK.get(_nm, -1)))
+                if _missed:
+                    for _mk in ("_phase_wait", "_phase_transition", "_phase_error",
+                                "_phase_reason", "_phase_detail"):
+                        step.pop(_mk, None)
+                    step["_phase_error"] = (
+                        "phase_pre_window_missed: phase/end 花括号是转入%s之前的连锁，"
+                        "当前 obs.phase=%s（逻辑 %s, turn_player=%s）已在目标阶段或其后/"
+                        "不在对应回合，转入前窗口已过；阶段内行动请写到声明后的平级步骤"
+                        % (_nm, (obs or {}).get("phase"), _cur, _tp or "?"))
+                    step["_phase_reason"] = "phase_pre_window_missed"
+                    return step
+            # Enter an instant phase declaration: advance the enclosing
+            # sequence and open a phase frame.  The frame runs the
+            # pre-transition chain first, then confirms the phase.
             f["i"] += 1
-            st.append({"k": "phase", "steps": step.get("steps") or [], "i": 0,
+            st.append({"k": "phase", "steps": step.get("pre_steps") or [], "i": 0,
+                       "pre": bool(step.get("pre_steps")),
                        "phase": step.get("phase"),
                        "owner": step.get("owner") or "you",
-                       "on_mismatch": step.get("on_mismatch") or "skip"})
-            try:
-                state.setdefault("_phase_anchor_events", []).append({
-                    "phase": step.get("phase"),
-                    "owner": step.get("owner") or "you",
-                    "obs_phase": (obs or {}).get("phase"),
-                    "turn_player": (obs or {}).get("turn_player"),
-                    "prompt": prompt, "detail": _pd})
-            except Exception:
-                pass
+                       "on_mismatch": step.get("on_mismatch") or "skip",
+                       "step": step, "confirmed": False})
             continue
+        if op == "end":
+            # 2027-01-01 phase End / end split: `end` is the turn-really-ends
+            # declaration.  It is a no-prompt step consumed by try_execute only
+            # after the engine is in our End Phase (after phase End).
+            _tp = str((obs or {}).get("turn_player") or "")
+            _lc = phase_anchor_of_obs((obs or {}).get("phase"))
+            for _mk in ("_end_error", "_end_reason"):
+                step.pop(_mk, None)
+            if _tp != "you" or _lc != "End":
+                step["_end_error"] = (
+                    "end_not_in_end_phase: end 是回合真正结束（到对方回合），只能在"
+                    "我方 End 阶段声明后执行；当前 turn_player=%s obs.phase=%s prompt=%s。"
+                    "进入 End 阶段写 phase End（大多数情况直接写裸 end，编译器会补 phase End）"
+                    % (_tp or "?", (obs or {}).get("phase"), prompt))
+                step["_end_reason"] = "end_not_in_end_phase"
+            return step
         if op == "if":
             f["i"] += 1
             branch = step.get("then") if check_when(step.get("when"), obs) else step.get("else")
@@ -3303,9 +3585,66 @@ def _unselect_next_action(plan, prompt, offers):
             "selection already matches the plan but finishable=false (no finish offer)"}
 
 
+def _consume_trailing_end(state, obs=None, prompt=None):
+    """2007-01-01 phase End / end split: after the End transition offer was
+    played, a following plain `end` sibling (no End-phase actions in between)
+    is the same "end the turn now" declaration; consume it immediately so the
+    flow completes and the End-phase chain windows are mechanically passed."""
+    st = (state or {}).get("stack") or []
+    for idx in range(len(st) - 1, -1, -1):
+        f = st[idx]
+        if not isinstance(f, dict) or f.get("k") != "seq":
+            continue
+        steps = f.get("steps") or []
+        i = int(f.get("i") or 0)
+        if i < len(steps) and isinstance(steps[i], dict) and steps[i].get("op") == "end":
+            f["i"] = i + 1
+            try:
+                state["_end_declared"] = {"turn": (obs or {}).get("turn"), "at": "phase_end"}
+                state["_end_declared_step"] = steps[i]
+            except Exception:
+                pass
+            # 2027-01-01: the trailing end turns "phase End + end" into the
+            # turn-end declaration.  The End phase frame was waiting for
+            # obs.phase == End, but the engine may move straight to the
+            # opponent's turn (no own End-phase prompt), which would leave the
+            # frame stuck on phase_not_own_turn and block following siblings
+            # (e.g. an opponent scope).  The End transition has been played and
+            # there are no End-phase actions between it and end, so close the
+            # frame now and anchor the following siblings.
+            try:
+                _top = st[-1] if st else None
+                if (isinstance(_top, dict) and _top.get("k") == "phase"
+                        and _top.get("phase") == "End"
+                        and (_top.get("owner") or "you") == "you"):
+                    st.pop()
+                    _parent = st[-1] if st else None
+                    if isinstance(_parent, dict) and _parent.get("k") == "seq":
+                        _parent["phase_anchor"] = {"phase": "End", "owner": "you"}
+                    state["_end_phase_entered"] = {"turn": (obs or {}).get("turn"), "at": "phase_end"}
+            except Exception:
+                pass
+            return True
+        return False
+    return False
+
+
 def _complete_flow_step(state, step, res, prompt, obs, direct_phase=False):
     """Shared success bookkeeping for try_execute (advance/follow/receipt)."""
     advance(state)
+    # 2027-01-01 instant phase: completing the transition step (the phase step
+    # itself, after it played battle/mp2/end) confirms the open phase frame; the
+    # next peek pops it and anchors its plain siblings.
+    try:
+        _top = (state.get("stack") or [])[-1] if state.get("stack") else None
+        if (isinstance(_top, dict) and _top.get("k") == "phase"
+                and isinstance(step, dict) and step.get("op") == "phase"):
+            # The transition action was submitted; the frame stays open until
+            # the engine observation really shows the declared phase (there may
+            # be chain windows of the previous phase before the change).
+            _top["transitioned"] = True
+    except Exception:
+        pass
     if isinstance(step.get("follow"), list) and step.get("follow"):
         # 0.7.13 multi-prompt bundle: follow-up prompts are answered by follow.
         _follow = copy.deepcopy(step["follow"])
@@ -3482,6 +3821,36 @@ def select_chain_auto_offer(auto, offers):
     return None
 
 
+def mechanic_auto(prompt, params, offers, obs=None):
+    """2027-01-01 flow.auto removed: unconditional mechanic defaults."""
+    params = params or {}
+    offers = offers or []
+    if prompt == "select_card":
+        r = _execute_auto_select_card({}, params, offers)
+        if r:
+            r["auto"] = "mechanic_select_card"
+            return r
+        return None
+    if prompt == "select_option":
+        opts = [o for o in offers if isinstance(o, dict) and o.get("kind") == "option"]
+        if opts:
+            return {"ok": True, "choice": [_offer_id(opts[0])],
+                    "auto": "mechanic_select_option", "detail": "mechanic option 0"}
+        return None
+    if prompt == "select_position":
+        for o in offers:
+            if (isinstance(o, dict) and o.get("kind") == "position"
+                    and "face_up_attack" in str(o.get("label") or "")):
+                return {"ok": True, "choice": [_offer_id(o)],
+                        "auto": "mechanic_select_position"}
+        return None
+    if prompt in ("select_effect_yn", "select_yesno"):
+        if any(isinstance(o, dict) and o.get("id") == "yes" for o in offers):
+            return {"ok": True, "choice": ["yes"], "auto": "mechanic_yes"}
+        return None
+    return None
+
+
 def execute_auto(auto, prompt, params, offers, obs=None):
     auto = auto or {}
     params = params or {}
@@ -3597,8 +3966,53 @@ def try_execute(state, prompt, params, offers, obs, bailout=False, bailout_auto=
         step = peek(state, obs, prompt=prompt, opp_actions=opp_actions)
         if step is None:
             return {"kind": "done"}
-        _direct_phase = bool((state.get("stack") or [])
-                             and state["stack"][-1].get("k") == "phase")
+        _direct_phase = bool(current_phase_anchor(state))
+        if step.get("op") == "phase":
+            # NOTE: a waiting phase (not reached yet) is NOT returned here: an
+            # AUTO prompt (flow.auto / forced unique) still answers the current
+            # prompt while the flow waits; only if the prompt cannot be answered
+            # does the bottom of the loop surface kind=wait.
+            if step.get("_phase_error"):
+                return {"kind": "interrupt",
+                        "reason": (step.get("_phase_reason")
+                                   or "phase_transition_unavailable"),
+                        "step": step, "detail": step.get("_phase_error")}
+            _trans = step.get("_phase_transition")
+            if _trans:
+                # Instant phase declaration at the engine prompt that carries
+                # the transition offer (battle / mp2 / end): play that offer.
+                _tstep = dict(step)
+                _tstep["op"] = _trans
+                _tres = execute_step(_tstep, prompt, params, offers, obs)
+                if _tres.get("ok"):
+                    _tres = dict(_tres)
+                    _tres["detail"] = ("phase %s transition (%s)" % (
+                        step.get("phase"), _tres.get("detail") or _trans))
+                    _out = _complete_flow_step(state, step, _tres, prompt, obs,
+                                               _direct_phase)
+                    if str(step.get("phase") or "") == "End":
+                        _consume_trailing_end(state, obs, prompt)
+                    return _out
+                return {"kind": "interrupt", "reason": "phase_transition_unavailable",
+                        "step": step,
+                        "detail": ("phase %s 需要当前 prompt 的 %s offer，但当前 offers 没有匹配项"
+                                   "（prompt=%s, op=%s）；转阶段只能从允许的决策面发起"
+                                   % (step.get("phase"), _trans, prompt, _trans))}
+        if step.get("op") == "end":
+            if step.get("_end_error"):
+                return {"kind": "interrupt",
+                        "reason": step.get("_end_reason") or "end_not_in_end_phase",
+                        "step": step, "detail": step.get("_end_error")}
+            # `end` = the turn really ends: a no-prompt declaration consumed
+            # once the engine is in our End Phase.  Remaining End-phase chain
+            # windows are mechanically passed (end_declared).
+            advance(state)
+            try:
+                state["_end_declared"] = {"turn": (obs or {}).get("turn"), "at": prompt}
+            except Exception:
+                pass
+            skipped += 1
+            continue
         if step.get("op") == "announce":
             # dryrun-only declaration modeling.  The live controller never gets
             # announce_card prompts (WindBot's own AI answers the real
@@ -3714,7 +4128,10 @@ def try_execute(state, prompt, params, offers, obs, bailout=False, bailout_auto=
             return {"kind": "interrupt", "reason": "step_no_legal_mapping",
                     "step": step, "detail": "no legal offer maps to this step"}
         if prompt in AUTO_PROMPTS:
-            ar = execute_auto(state.get("auto"), prompt, params, offers, obs)
+            # 2027-01-01 flow.auto removed: unconditional mechanic defaults
+            # (select_card count=min / option 0 / position face_up_attack /
+            # select_place first legal / yn default yes) are handled here.
+            ar = mechanic_auto(prompt, params, offers, obs)
             if ar and ar.get("ok"):
                 state["auto_executed"] = int(state.get("auto_executed", 0)) + 1
                 return {"kind": "auto", "choice": ar["choice"],
@@ -3723,7 +4140,7 @@ def try_execute(state, prompt, params, offers, obs, bailout=False, bailout_auto=
         # unique option / a yes-no prompt without a 'no' offer needs no written
         # step -- the engine's answer is forced.  An explicit flow.auto mapping
         # for this prompt stays an assertion (a failed auto is not replaced).
-        if prompt in FORCED_SINGLE_PROMPTS and not auto_declared(state.get("auto"), prompt):
+        if prompt in FORCED_SINGLE_PROMPTS:
             fc = forced_single_choice(prompt, offers)
             if fc:
                 state["auto_executed"] = int(state.get("auto_executed", 0)) + 1
@@ -3731,16 +4148,16 @@ def try_execute(state, prompt, params, offers, obs, bailout=False, bailout_auto=
                         "detail": "forced unique offer (no step needed)",
                         "auto": "forced_unique"}
         if step.get("op") == "phase":
-            _ph = step.get("phase")
-            _ow = step.get("owner") or "you"
-            return {"kind": "interrupt", "reason": "phase_anchor_not_matched",
+            if step.get("_phase_wait"):
+                # Instant phase declaration not reached yet: the flow stays
+                # installed and the normal decision layers answer this prompt.
+                return {"kind": "wait", "reason": "phase_not_reached",
+                        "step": step, "detail": step.get("_phase_detail") or ""}
+            return {"kind": "interrupt",
+                    "reason": (step.get("_phase_reason")
+                               or "phase_transition_unavailable"),
                     "step": step,
-                    "detail": ("phase 锚未命中：phase=%s owner=%s；当前 obs.phase=%s "
-                               "turn_player=%s prompt=%s。严格顺序：锚前的中间 prompt 必须由"
-                               "前序块/flow.auto/policy 覆盖，否则中断交 LLM replan；"
-                               "phase 头不消耗 prompt，也不是安装条件")
-                              % (_ph, _ow, (obs or {}).get("phase"),
-                                 (obs or {}).get("turn_player"), prompt)}
+                    "detail": step.get("_phase_error") or "phase declaration status error"}
         # 2027-01-01 wording fix: list the canonical step op first and make
         # clear the parenthesised names are ENGINE PROMPTS the step answers
         # (select_card answers both select_card and select_unselect_card
@@ -3809,6 +4226,22 @@ def consume_leading_choice_duplicate(state, prompt, params, offers, obs, choice,
     return state, False
 
 
+def _strip_phase_runtime_markers(obj):
+    """Remove peek()'s runtime-only phase markers from a doc tree (in place)."""
+    _keys = ("_phase_wait", "_phase_transition", "_phase_error", "_phase_reason",
+             "_phase_detail", "_end_error", "_end_reason")
+    if isinstance(obj, dict):
+        for k in _keys:
+            obj.pop(k, None)
+        for v in list(obj.values()):
+            if isinstance(v, (dict, list)):
+                _strip_phase_runtime_markers(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            if isinstance(v, (dict, list)):
+                _strip_phase_runtime_markers(v)
+
+
 def derive_entry_choice(doc, prompt, params, offers, obs, opp_actions=None):
     """2027-01-01 choice-optional contract: derive the answer to the CURRENT
     prompt from the flow's executable entry.
@@ -3840,6 +4273,12 @@ def derive_entry_choice(doc, prompt, params, offers, obs, opp_actions=None):
         r = try_execute(st, prompt, params if isinstance(params, dict) else {},
                         list(offers or []), obs if isinstance(obs, dict) else {},
                         opp_actions=opp_actions)
+        # 2027-01-01: peek() marks the phase step objects with runtime keys
+        # (_phase_transition/_phase_wait/...).  The trial above references the
+        # caller's step objects directly, so strip those markers before the caller
+        # validates/installs the same document (otherwise validate_flow rejects
+        # the extra fields: "field '_phase_transition' not allowed for op phase").
+        _strip_phase_runtime_markers(_doc)
     except Exception as exc:
         return {"ok": False, "reason": "derive_error",
                 "detail": (type(exc).__name__ + ": " + str(exc))[:240],
@@ -3880,7 +4319,7 @@ def step_path_of(doc, target):
             w = "%s[%d]" % (where, i)
             if s is target:
                 return w
-            for key in ("follow", "then", "else", "steps"):
+            for key in ("follow", "then", "else", "steps", "pre_steps"):
                 r = walk(s.get(key), w + "." + key)
                 if r:
                     return r
@@ -3921,7 +4360,7 @@ def step_path_by_value(doc, target):
             w = "%s[%d]" % (where, i)
             if _strip_runtime_keys(s) == want:
                 return w
-            for key in ("follow", "then", "else", "steps"):
+            for key in ("follow", "then", "else", "steps", "pre_steps"):
                 r = walk(s.get(key), w + "." + key)
                 if r:
                     return r
@@ -3962,7 +4401,7 @@ def annotate_step_paths(doc):
                 continue
             p = "%s[%d]" % (prefix, i)
             s["_src_path"] = p
-            for key in ("follow", "then", "else", "steps"):
+            for key in ("follow", "then", "else", "steps", "pre_steps"):
                 if isinstance(s.get(key), list):
                     _tag(s.get(key), p + "." + key)
             for ci, case in enumerate(s.get("cases") or []):

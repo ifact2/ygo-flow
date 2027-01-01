@@ -5,18 +5,18 @@
 # @requires: 手牌有小红（直播☆双子 姬丝基勒）；卡组有小蓝（直播☆双子 璃拉）；手牌有直播☆双子 璃拉·甜蜜可对应灰流丽
 # @when: {"phase_in": ["Main1"]}
 #
-# 教学示例：无对局快照时 spsummon_effect 只有静态预览（macro verified=false），
+# 教学示例：无对局快照时 spsummon（effect{} 内的效果特召宏）只有静态预览（macro verified=false），
 # 不能当作卡效已验证；有快照时由编译器按真实引擎展开。
+# 空 spsummon 块 = 不发动可选登场诱发；要发动就写 chain "直播☆双子 璃拉" { effect { ... } }。
 
 summon "直播☆双子 姬丝基勒"
 chain "直播☆双子 姬丝基勒" {               # CL1 小红①：效果特召小蓝（璃拉）
   opp chain "灰流丽" {                       # CL2 对手灰流丽（期望的对手动作）
-    chain "直播☆双子 璃拉·甜蜜" { }         # CL3 我方手牌连锁：无效对手这个效果
+    chain "直播☆双子 璃拉·甜蜜"             # CL3 我方手牌连锁：无效对手这个效果（无块=只声明发动）
   }
   effect {
-    spsummon_effect "直播☆双子 璃拉" {      # 小红①效果特召小蓝（目标/落位/登场诱发由规则语义宏表达）
+    spsummon "直播☆双子 璃拉" {             # 效果特召宏：目标/落位/登场诱发由规则语义宏表达
       place zone=monster column=5
-      # 空块 = 不发动小蓝①；要发动就写 chain "直播☆双子 璃拉" { effect { ... } }
     }
   }
 }

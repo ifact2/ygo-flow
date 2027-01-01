@@ -199,7 +199,18 @@ def _parse_doc_text(text, flow_id=None, resume=None, entry=None):
     try:
         prepared = flow_text.prepare_doc_from_source(
             text, flow_id=flow_id, resume=resume, entry=entry)
-        return prepared.get("doc")
+        doc = prepared.get("doc")
+        # 2027-01-01 phase End / end: the compiler expands a bare end into
+        # [phase End, end]; files loaded for submission/execution (manager
+        # flow_file, flow_tool install, exp_script install) must see the same
+        # canonical steps before validate_flow / derive_entry_choice run.
+        if isinstance(doc, dict):
+            try:
+                from . import flow as flow_engine
+                flow_engine.expand_end_sugar(doc)
+            except Exception:
+                pass
+        return doc
     except flow_text.FlowTextError as exc:
         err = exc.as_error()
         raise FlowWorkError("invalid_flow_text: [%s] line %s col %s: %s"

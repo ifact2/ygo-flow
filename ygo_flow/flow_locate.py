@@ -176,7 +176,7 @@ def path_line(path, index):
     return index.get("")
 
 
-_PATH_RE = re.compile(r"^((?:steps|auto|when|require|response|phase_policy|follow)"
+_PATH_RE = re.compile(r"^((?:steps|auto|when|require|response|phase_policy|follow|pre_steps)"
                       r"(?:\[[^\]]+\]|\.[A-Za-z_][A-Za-z0-9_]*)*)")
 
 _FIELD_PREFIXES = ("schema", "id", "deck", "description", "when", "require",
@@ -316,8 +316,10 @@ def _primitive_paths(steps, prefix, out):
         elif op == "scope":
             _primitive_paths(step.get("steps"), path + ".steps", out)
         elif op == "phase":
-            # 2027-01-01 phase anchor: nested steps keep 1-based line mapping.
-            _primitive_paths(step.get("steps"), path + ".steps", out)
+            # 2027-01-01 instant phase: pre-transition chains keep line mapping.
+            _primitive_paths(step.get("pre_steps"), path + ".pre_steps", out)
+        elif op == "end" and isinstance(step.get("pre_steps"), list):
+            _primitive_paths(step.get("pre_steps"), path + ".pre_steps", out)
         elif op in ("summon", "spsummon", "activate", "set_monster", "set_spell",
                     "reposition", "battle", "attack", "mp2", "end_battle", "end",
                     "select_card", "effect_yes", "effect_no", "option", "position",
@@ -346,7 +348,7 @@ def annotate_errors(errors, text, doc=None, default_path=None):
     src = text if isinstance(text, str) else None
     if src:
         try:
-            # 2027-01-01 spsummon_effect: a macro source's expanded doc has
+            # 2027-01-01 spsummon: a macro source's expanded doc has
             # different paths than the authoring text; the expansion registers
             # its remapped line_map keyed by (text sha, expanded doc sha).
             _cached = None

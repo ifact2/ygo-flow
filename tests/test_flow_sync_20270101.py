@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 YgoPlayer contributors
-"""2027-01-01 sync tests: header meta, the spsummon_effect compile-time macro,
+"""2027-01-01 sync tests: header meta, the spsummon compile-time macro,
 dynamic-entry-only continuation (hand-written resume is closed), chain -> yn
 adaptation and line-aware compact issues (synthetic card data only)."""
 import copy
@@ -33,7 +33,7 @@ HEADER = [
 MACRO_BASIC = (
     'activate "Fixture Scout"\n'
     "effect {\n"
-    '  spsummon_effect "Fixture Chimera" {\n'
+    '  spsummon "Fixture Chimera" {\n'
     "    place zone=monster column=1\n"
     '    chain "Fixture Chimera" { effect { } }\n'
     "  }\n"
@@ -124,24 +124,26 @@ class FlowSyncTests(unittest.TestCase):
         doc["meta"]["intent"] = "changed"
         self.assertNotEqual(sha1, flow_compile.flow_doc_sha256(doc))
 
-    def test_spsummon_effect_parses_as_a_macro_and_expands_statically(self):
+    def test_spsummon_parses_as_a_macro_and_expands_statically(self):
         doc = self._parse(MACRO_BASIC)
         macro = doc["steps"][0]["follow"][0]
-        self.assertEqual(macro["op"], "spsummon_effect")
+        self.assertEqual(macro["op"], "spsummon")
         self.assertEqual(macro["card"], "Fixture Chimera")
         self.assertEqual(macro["follow"][0]["op"], "place")
         self.assertEqual((macro["follow"][0]["zone"], macro["follow"][0]["column"]),
                          ("monster", 1))
         self.assertEqual((macro["follow"][1]["op"], macro["follow"][1]["card"]),
                          ("chain", "Fixture Chimera"))
-        self.assertNotIn("spsummon_effect", flow_engine.PRIMITIVE_OPS)
+        # 2027-01-01: spsummon is both the effect{} macro and the top-level
+        # select_idle primitive.
+        self.assertIn("spsummon", flow_engine.PRIMITIVE_OPS)
         res = flow_macro.expand_static(doc, card_db=self.cdb, text=MACRO_BASIC)
         self.assertTrue(res["ok"])
         self.assertFalse(res["verified"])
         exp = res["macro_expansion"]
         self.assertEqual(exp["strategy"], "static_preview")
         self.assertTrue(exp["needs_engine"])
-        self.assertIn("spsummon_effect_static_preview", exp["warnings"])
+        self.assertIn("spsummon_static_preview", exp["warnings"])
         self.assertTrue(exp["chosen"])
         ops = [s["op"] for s in res["doc"]["steps"][0]["follow"]]
         self.assertEqual(ops, ["select_card", "place", "effect_yes"])
@@ -149,47 +151,47 @@ class FlowSyncTests(unittest.TestCase):
                               ("card_id=900003", "card_id", 900003),
                               ('"Fixture Chimera"', "card", "Fixture Chimera"),
                               ('card="Fixture Chimera"', "card", "Fixture Chimera")):
-            src = 'activate "Fixture Scout"\neffect { spsummon_effect %s { } }\n' % ref
+            src = 'activate "Fixture Scout"\neffect { spsummon %s { } }\n' % ref
             got = self._parse(src)["steps"][0]["follow"][0]
             self.assertEqual(got[key], val, ref)
-        empty = self._parse('activate "Fixture Scout"\neffect { spsummon_effect 900003 { } }\n')
+        empty = self._parse('activate "Fixture Scout"\neffect { spsummon 900003 { } }\n')
         self.assertNotIn("follow", empty["steps"][0]["follow"][0])
         res_empty = flow_macro.expand_static(empty, card_db=self.cdb)
         self.assertTrue(res_empty["ok"])
         self.assertFalse(res_empty["verified"])
         self.assertIn("effect_no", [s["op"] for s in res_empty["doc"]["steps"][0]["follow"]])
 
-    def test_spsummon_effect_scope_and_shape_errors(self):
+    def test_spsummon_scope_and_shape_errors(self):
         def code(src):
             return self._err(src).code
-        self.assertEqual(code("spsummon_effect 900003 { }\n"),
-                         "text_spsummon_effect_scope_denied")
-        self.assertEqual(code("phase Main1 { spsummon_effect 900003 { } }\n"),
-                         "text_spsummon_effect_scope_denied")
-        self.assertEqual(code('activate "Fixture Scout"\ncost { spsummon_effect 900003 { } }\n'),
-                         "text_spsummon_effect_scope_denied")
-        self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon_effect 900003 { spsummon_effect 900002 { } } }\n'),
-                         "text_spsummon_effect_scope_denied")
-        self.assertEqual(code('opp activate "Fixture Scout" { effect { spsummon_effect 900003 { } } }\n'),
-                         "text_spsummon_effect_scope_denied")
-        self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon_effect { } }\n'),
+        self.assertEqual(code("spsummon 900003 { }\n"),
+                         "text_spsummon_scope_denied")
+        self.assertEqual(code("phase Main1 { spsummon 900003 { } }\n"),
+                         "text_spsummon_scope_denied")
+        self.assertEqual(code('activate "Fixture Scout"\ncost { spsummon 900003 { } }\n'),
+                         "text_spsummon_scope_denied")
+        self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon 900003 { spsummon 900002 { } } }\n'),
+                         "text_spsummon_scope_denied")
+        self.assertEqual(code('opp activate "Fixture Scout" { effect { spsummon 900003 { } } }\n'),
+                         "text_spsummon_scope_denied")
+        self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon { } }\n'),
                          "text_spsummon_missing_card")
-        self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon_effect 900003 }\n'),
-                         "text_spsummon_effect_missing_body")
-        self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon_effect 900003 place=5 { } }\n'),
-                         "text_spsummon_effect_place_param_removed")
-        self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon_effect 900003 { place 1\n place 2 } }\n'),
-                         "text_spsummon_effect_place_duplicate")
-        self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon_effect 900003 { pass\n chain 900003 { effect { } } } }\n'),
-                         "text_spsummon_effect_contradiction")
+        self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon 900003 }\n'),
+                         "text_spsummon_missing_body")
+        self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon 900003 place=5 { } }\n'),
+                         "text_spsummon_place_param_removed")
+        self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon 900003 { place 1\n place 2 } }\n'),
+                         "text_spsummon_place_duplicate")
+        self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon 900003 { pass\n chain 900003 { effect { } } } }\n'),
+                         "text_spsummon_contradiction")
         for ref in ("name_contains=Chimera", "names=[900003]", "[900003]", "[]"):
-            self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon_effect %s { } }\n' % ref),
-                             "text_spsummon_effect_card_invalid", ref)
-        src = 'activate "Fixture Scout"\neffect {\n  spsummon_effect 900003 place=5 { }\n}\n'
+            self.assertEqual(code('activate "Fixture Scout"\neffect { spsummon %s { } }\n' % ref),
+                             "text_spsummon_card_invalid", ref)
+        src = 'activate "Fixture Scout"\neffect {\n  spsummon 900003 place=5 { }\n}\n'
         exc = self._err(src)
-        self.assertEqual(exc.code, "text_spsummon_effect_place_param_removed")
+        self.assertEqual(exc.code, "text_spsummon_place_param_removed")
         self.assertEqual(exc.line, 3)
-        self.assertIn("spsummon_effect", exc.snippet)
+        self.assertIn("spsummon", exc.snippet)
         with_map = flow_text.parse_flow_text_with_map(MACRO_BASIC)
         lm = with_map.line_map
         self.assertEqual(lm["steps[0].follow[0]"][0], 3)
@@ -231,7 +233,8 @@ class FlowSyncTests(unittest.TestCase):
             pure, resume=True, entry="select_card Courier", flow_id="tpl")
         inst = prepared["doc"]
         self.assertNotIn("resume", inst)
-        self.assertEqual([s["op"] for s in inst["steps"]], ["select_card", "end"])
+        # 2027-01-01 end sugar in the flattened suffix.
+        self.assertEqual([s["op"] for s in inst["steps"]], ["select_card", "phase", "end"])
         self.assertEqual((prepared["resume_entry"] or {}).get("mode"), "dynamic")
         legacy = {"schema": "ygo-flow/1", "id": "legacy", "deck": "FixtureDeck",
                   "text_form": "bare", "steps": [{"op": "end"}],
@@ -271,11 +274,15 @@ class FlowSyncTests(unittest.TestCase):
         r_other = flow_engine.try_execute(st_other, "select_effect_yn",
                                           {"card": {"id": 99999999, "name": "other"}},
                                           offers, obs)
-        self.assertEqual(r_other.get("kind"), "interrupt")
+        # 2027-01-01 unconditional mechanic defaults: the chain step does not
+        # answer another card's window; the prompt gets the mechanic yes answer.
+        self.assertEqual(r_other.get("kind"), "auto")
+        self.assertEqual(r_other.get("auto"), "mechanic_yes")
         self.assertEqual(st_other["steps_executed"], 0)
         st_yesno = state()
         r_yesno = flow_engine.try_execute(st_yesno, "select_yesno", {"desc": 1}, offers, obs)
-        self.assertEqual(r_yesno.get("kind"), "interrupt")
+        self.assertEqual(r_yesno.get("kind"), "auto")
+        self.assertEqual(r_yesno.get("auto"), "mechanic_yes")
 
     def test_line_precision_survives_macro_expansion_and_compact_issue(self):
         doc = self._parse(MACRO_BASIC)
@@ -285,7 +292,7 @@ class FlowSyncTests(unittest.TestCase):
         ann = flow_locate.annotate_errors([err], MACRO_BASIC, doc=res["doc"])
         self.assertEqual(ann[0]["line"], 3)
         self.assertEqual(ann[0]["column"], 3)
-        self.assertIn("spsummon_effect", ann[0]["snippet"])
+        self.assertIn("spsummon", ann[0]["snippet"])
         issue = core_dryrun.public_issue({"code": "x", "message": "m", "line": 7,
                                           "column": 3, "snippet": "bad line",
                                           "reason": "why", "step": 2,

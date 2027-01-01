@@ -7,7 +7,7 @@ Pure stdlib.  Parsing returns a plain JSON dict (existing flat action/follow
 schema plus additive metadata: top-level "annotations", "returns" and
 scope "opponent_plan").  Engine/validator/runtime ignore those metadata.
 
-See the flow-text design notes (v2.0) and the archived v1.0
+See the flow-text design notes and the archived v1.0
 spec.  Public API:
   TEXT_VERSION, SCHEMA
   FlowTextError(code, message, reason, line, column, snippet, as_error())
@@ -195,34 +195,59 @@ def tail_scope_chain(steps):
     sibling contents are irrelevant.  Control blocks are transparent here
     (only the action headers are compared).
     """
+    def _prev_phase(items, idx):
+        # 2027-01-01 instant phase: a declaration anchors its following
+        # siblings in the same sequence (until the next declaration), so the
+        # trailing action's phase context is the nearest preceding phase.
+        for j in range(idx - 1, -1, -1):
+            st = items[j]
+            if isinstance(st, dict) and st.get("op") == "phase":
+                hdr = _scope_header(st)
+                if hdr is not None:
+                    return hdr
+        return None
+
     def rec(items):
         if not isinstance(items, list):
             return []
-        for st in reversed(items):
+        for idx in range(len(items) - 1, -1, -1):
+            st = items[idx]
             if not isinstance(st, dict):
                 continue
             op = st.get("op")
             if op == "phase":
                 hdr = _scope_header(st)
                 if hdr is not None:
-                    return [hdr] + rec(st.get("steps") or [])
+                    return [hdr] + rec(st.get("pre_steps") or [])
                 return []
             hdr = _scope_header(st)
             if hdr is not None:
-                return [hdr] + rec(st.get("follow") or [])
+                ctx = _prev_phase(items, idx)
+                return ([ctx] if ctx else []) + [hdr] + rec(st.get("follow") or [])
             if op == "scope":
-                return rec(st.get("steps") or [])
+                inner = rec(st.get("steps") or [])
+                ctx = _prev_phase(items, idx)
+                return (([ctx] if ctx else []) + inner) if inner else []
             if op == "if":
-                return rec(st.get("then") or []) or rec(st.get("else") or [])
+                inner = rec(st.get("then") or []) or rec(st.get("else") or [])
+                ctx = _prev_phase(items, idx)
+                return (([ctx] if ctx else []) + inner) if inner else []
             if op == "branch":
                 cases = st.get("cases") or []
+                inner = []
                 for case in reversed(cases):
                     c = rec((case or {}).get("steps") or [])
                     if c:
-                        return c
-                return rec(st.get("default") or [])
+                        inner = c
+                        break
+                if not inner:
+                    inner = rec(st.get("default") or [])
+                ctx = _prev_phase(items, idx)
+                return (([ctx] if ctx else []) + inner) if inner else []
             if op in ("while", "repeat"):
-                return rec(st.get("steps") or [])
+                inner = rec(st.get("steps") or [])
+                ctx = _prev_phase(items, idx)
+                return (([ctx] if ctx else []) + inner) if inner else []
             return []
         return []
 
@@ -285,7 +310,7 @@ _ENTRY_NO_LABEL_OPS = frozenset(("battle", "mp2", "end_battle", "end", "chain_pa
                                  "effect_yes", "effect_no", "assert", "announce"))
 _ENTRY_PHASE_NAMES = ("Draw", "Standby", "Main1", "Battle", "Main2", "End")
 _ENTRY_PATH_RE = re.compile(
-    r"^steps\[\d+\](?:(?:\.follow|\.then|\.else|\.steps|\.default)\[\d+\]|"
+    r"^steps\[\d+\](?:(?:\.follow|\.then|\.else|\.steps|\.pre_steps|\.default)\[\d+\]|"
     r"\.cases\[\d+\]\.steps\[\d+\])*$")
 
 
@@ -304,17 +329,23 @@ def walk_resume_positions(doc):
         return out
 
     def walk(steps, prefix, entries, allowed, parent=None, key=None,
-             in_control=False, in_opp=False):
+             in_control=False, in_opp=False, phase_ctx=None):
         if not isinstance(steps, list):
             return
+        # 2027-01-01 instant phase: a phase declaration anchors its following
+        # siblings in the same sequence (and their follow scopes), exactly like
+        # the runtime phase frame.  Those anchors are phase CONTEXT for the
+        # skeleton (display + phase surface + opp-scope guard), not enclosing
+        # containers: they must not enter the flatten remainder slices.
+        pctx = list(phase_ctx or [])
         for i, st in enumerate(steps):
             if not isinstance(st, dict):
                 continue
             p = "%s[%d]" % (prefix, i)
             out.append({"path": p, "step": st, "parent": parent, "key": key,
                         "index": i, "container": steps, "allowed": bool(allowed),
-                        "entries": list(entries), "in_control": in_control,
-                        "in_opp": in_opp})
+                        "entries": list(entries), "phase_entries": list(pctx),
+                        "in_control": in_control, "in_opp": in_opp})
             op = st.get("op")
             fol = st.get("follow")
             if isinstance(fol, list):
@@ -325,27 +356,33 @@ def walk_resume_positions(doc):
                 walk(fol, p + ".follow", entries2,
                      allowed=(allowed and not in_control and not in_opp
                               and op in _SCOPE_ACTION_OPS),
-                     parent=st, key="follow", in_control=in_control, in_opp=in_opp)
+                     parent=st, key="follow", in_control=in_control, in_opp=in_opp,
+                     phase_ctx=pctx)
             if op == "if":
                 walk(st.get("then") or [], p + ".then", entries, False,
-                     parent=st, key="then", in_control=True, in_opp=in_opp)
+                     parent=st, key="then", in_control=True, in_opp=in_opp,
+                     phase_ctx=pctx)
                 walk(st.get("else") or [], p + ".else", entries, False,
-                     parent=st, key="else", in_control=True, in_opp=in_opp)
+                     parent=st, key="else", in_control=True, in_opp=in_opp,
+                     phase_ctx=pctx)
             elif op in ("while", "repeat"):
                 walk(st.get("steps") or [], p + ".steps", entries, False,
-                     parent=st, key="steps", in_control=True, in_opp=in_opp)
+                     parent=st, key="steps", in_control=True, in_opp=in_opp,
+                     phase_ctx=pctx)
             elif op == "branch":
                 for ci, case in enumerate(st.get("cases") or []):
                     if isinstance(case, dict):
                         walk(case.get("steps") or [], "%s.cases[%d].steps" % (p, ci),
                              entries, False, parent=st,
                              key="cases[%d].steps" % ci, in_control=True,
-                             in_opp=in_opp)
+                             in_opp=in_opp, phase_ctx=pctx)
                 walk(st.get("default") or [], p + ".default", entries, False,
-                     parent=st, key="default", in_control=True, in_opp=in_opp)
+                     parent=st, key="default", in_control=True, in_opp=in_opp,
+                     phase_ctx=pctx)
             elif op == "scope":
                 walk(st.get("steps") or [], p + ".steps", entries, False,
-                     parent=st, key="steps", in_control=True, in_opp=in_opp)
+                     parent=st, key="steps", in_control=True, in_opp=in_opp,
+                     phase_ctx=pctx)
                 plan = st.get("opponent_plan")
                 if isinstance(plan, dict):
                     for key2 in ("cost", "effect"):
@@ -353,15 +390,21 @@ def walk_resume_positions(doc):
                             walk(plan.get(key2), "%s.opponent_plan.%s" % (p, key2),
                                  entries, False, parent=st,
                                  key="opponent_plan.%s" % key2,
-                                 in_control=True, in_opp=True)
+                                 in_control=True, in_opp=True, phase_ctx=pctx)
             elif op == "phase":
                 entries2 = list(entries)
+                ph_entry = None
                 if _scope_header(st) is not None:
-                    entries2.append({"container": steps, "index": i, "step": st,
-                                     "path": p, "key": "steps"})
-                walk(st.get("steps") or [], p + ".steps", entries2,
+                    ph_entry = {"container": steps, "index": i, "step": st,
+                                "path": p, "key": "pre_steps"}
+                    entries2.append(ph_entry)
+                walk(st.get("pre_steps") or [], p + ".pre_steps", entries2,
                      allowed=(allowed and not in_control and not in_opp),
-                     parent=st, key="steps", in_control=in_control, in_opp=in_opp)
+                     parent=st, key="pre_steps", in_control=in_control, in_opp=in_opp,
+                     phase_ctx=pctx)
+                if ph_entry is not None:
+                    # following siblings of this declaration are anchored to it
+                    pctx = list(pctx) + [ph_entry]
 
     walk(root, "steps", [], True)
     return out
@@ -384,7 +427,7 @@ def scope_chain_entries(steps, base, line_map):
             entry["line"] = line
             entry["column"] = col
             if st.get("op") == "phase":
-                return [entry] + scope_chain_entries(st.get("steps") or [], path + ".steps", line_map)
+                return [entry] + scope_chain_entries(st.get("pre_steps") or [], path + ".pre_steps", line_map)
             return [entry] + scope_chain_entries(st.get("follow") or [], path + ".follow", line_map)
         op = st.get("op")
         if op == "scope":
@@ -853,7 +896,8 @@ def resolve_entry(doc, entry, line_map=None, src=None):
                            "请改用 path: 或删掉 resume 重新规划" % entry,
                            line=line, column=col, snippet=snippet, path=chosen["path"],
                            reason="Phase 1 仅承诺我方 action/phase 作用域")
-    for e in chosen.get("entries") or []:
+    for e in ((chosen.get("phase_entries") or [])
+              + (chosen.get("entries") or [])):
         est = e.get("step") if isinstance(e, dict) else None
         if (isinstance(est, dict) and est.get("op") == "phase"
                 and (est.get("owner") or "you") == "opponent"):
@@ -869,7 +913,13 @@ def resolve_entry(doc, entry, line_map=None, src=None):
                            line=line, column=col, snippet=snippet, path=chosen["path"],
                            reason="entry 前没有任何已执行上下文；不需要 resume")
     skeleton = []
-    for e in chosen.get("entries") or []:
+    # 2027-01-01: `end` is the turn-end declaration itself (a bare end is
+    # sugar-expanded to [phase End, end]).  Do not attach the preceding End
+    # phase as entry context: a dynamic entry AT end (e.g. from Main1 with an
+    # end offer) legitimately plays the End transition itself.
+    _phase_ctx = ([] if str(step.get("op") or "") == "end"
+                  else (chosen.get("phase_entries") or []))
+    for e in (_phase_ctx + (chosen.get("entries") or [])):
         hdr = _scope_header(e.get("step"))
         if hdr is None:
             continue
@@ -879,6 +929,11 @@ def resolve_entry(doc, entry, line_map=None, src=None):
             ln, cl = line_map[e.get("path")]
             hdr["line"] = int(ln)
             hdr["column"] = int(cl)
+        else:
+            # keep the historical skeleton shape (line/column present) for
+            # callers that flatten a doc parsed without a line map
+            hdr.setdefault("line", 1)
+            hdr.setdefault("column", 1)
         skeleton.append(hdr)
     return {"kind": loc["kind"], "locator": entry, "path": chosen["path"],
             "line": line, "column": col, "op": step.get("op"),
@@ -949,6 +1004,12 @@ def flatten_entry_doc(doc, entry, line_map=None):
     if meta is None:
         raise _entry_error("entry_not_found", "entry '%s' 展平失败（模板里没有 marker）" % entry,
                            reason="内部展平失败")
+    # 2027-01-01 instant phase: the entry skeleton is the enclosing scope chain
+    # PLUS preceding phase context for sibling actions (resolve_entry knows
+    # both; apply_resume_flatten only sees enclosing containers).  Always use
+    # the resolved skeleton so dynamic-entry phase surface checks see the phase
+    # header too.
+    meta["skeleton"] = [dict(h) for h in (resolved.get("skeleton") or [])]
     remap_annotations(template, meta.get("path_map") or [])
     out = _entry_meta_from_resolved(resolved, meta, True, entry)
     return template, out
@@ -1049,8 +1110,10 @@ def walk_settlement_scope_violations(doc):
                         walk(case.get("steps") or [], "%s.cases[%d].steps" % (p, ci),
                              in_resolution)
                 walk(st.get("default") or [], p + ".default", in_resolution)
-            elif op in ("scope", "phase"):
+            elif op == "scope":
                 walk(st.get("steps") or [], p + ".steps", in_resolution)
+            elif op == "phase":
+                walk(st.get("pre_steps") or [], p + ".pre_steps", in_resolution)
             if op == "scope" and isinstance(st.get("opponent_plan"), dict):
                 plan = st.get("opponent_plan") or {}
                 for key in ("cost", "effect"):
@@ -1158,9 +1221,9 @@ class _Parser(object):
         # 2027-01-01 header meta (@intent/@cards/... at the top of a 3.0 file).
         self.card_db = card_db
         self.header_meta = None
-        # 2027-01-01 spsummon_effect macro: resolution-scope kind stack.
+        # 2027-01-01 spsummon macro: resolution-scope kind stack.
         # "effect" = action/chain effect{} (macro allowed), "cost" = cost{},
-        # "macro_body" = direct body of spsummon_effect (settlement/return steps
+        # "macro_body" = direct body of spsummon (settlement/return steps
         # not allowed there).  Control-flow blocks are transparent.
         self._res_stack = []
 
@@ -1731,6 +1794,10 @@ class _Parser(object):
                                     "entry '%s' 展平失败" % self.entry,
                                     reason="内部展平失败")
             self._resume_path_map = _meta.get("path_map") or []
+            # 2027-01-01 instant phase: keep the resolved phase context in the
+            # dynamic-entry skeleton (apply_resume_flatten only sees enclosing
+            # containers, not preceding phase anchors for sibling actions).
+            _meta["skeleton"] = [dict(h) for h in (_resolved.get("skeleton") or [])]
             self._resume_entry_meta = _entry_meta_from_resolved(
                 _resolved, _meta, True, self.entry)
             self.resume_skeleton = []
@@ -1742,7 +1809,9 @@ class _Parser(object):
         if not self.doc.get("steps"):
             raise FlowTextError("text_empty", "文本 flow 没有可执行语句", 1, 1, "",
                                 "至少写一个执行语句（如 activate / summon / end）")
-        self._ensure_auto_fallbacks()
+        # 2027-01-01 flow.auto removed: mechanical defaults are unconditional, so
+        # the parser no longer injects synthetic resolution_fallback declarations
+        # (they would also break round-trip of raw nested steps).
         self._resolve_annotations()
         self._remap_resume_annotations()
         if self._returns:
@@ -1971,14 +2040,12 @@ class _Parser(object):
                 if self._peek() != "{":
                     self.i = save
                     break
-                self.i += 1
-                self._add_node("auto", "", save)
-                auto = self._parse_auto_block()
-                self._expect_close_brace()
-                self._set_top("auto", auto, *self._loc(save))
-                self._finish_node("auto")
-                self._end_statement()
-                continue
+                self._err("text_auto_removed",
+                          "auto 块已移除（2027-01-01）：机械默认由执行层无条件处理"
+                          "（select_card count=min / select_option index=0 / "
+                          "select_position face_up_attack / select_place 首个合法落位 / "
+                          "select_yesno、select_effect_yn 默认 yes）；非机械决策请写显式步骤或 chain",
+                          save, "flow.auto 不再存在")
             if w in ("response", "phase_policy"):
                 self._consume_word(w)
                 self._skip_inline()
@@ -1998,8 +2065,44 @@ class _Parser(object):
         self.doc["steps"] = steps
         self._finish_node("steps")
 
+    def _shift_top_paths_from(self, at):
+        """Renumber top-level steps[i] paths >= at after inserting a step.
+
+        Keeps line_map / node tree / annotations in sync with the parsed tree
+        when the bare-`end` sugar inserts an implicit `phase End` step.
+        """
+        def shift_key(k):
+            m = re.match(r"^steps\[(\d+)\](.*)$", str(k or ""))
+            if not m:
+                return k
+            n = int(m.group(1))
+            if n < at:
+                return k
+            return "steps[%d]%s" % (n + 1, m.group(2))
+        self.line_map = dict((shift_key(k), v) for k, v in (self.line_map or {}).items())
+        self.step_by_path = dict((shift_key(k), v)
+                                 for k, v in (self.step_by_path or {}).items())
+        new_nodes = {}
+        for p, n in (self.nodes or {}).items():
+            if not isinstance(n, dict):
+                continue
+            nn = dict(n)
+            nn["path"] = shift_key(p)
+            if isinstance(nn.get("parent"), str):
+                nn["parent"] = shift_key(nn["parent"])
+            if isinstance(nn.get("children"), list):
+                nn["children"] = [shift_key(x) for x in nn["children"]]
+            new_nodes[nn["path"]] = nn
+        self.nodes = new_nodes
+        anns = self.doc.get("annotations")
+        if isinstance(anns, list):
+            for a in anns:
+                if isinstance(a, dict) and isinstance(a.get("target"), str):
+                    a["target"] = shift_key(a["target"])
+
     def _parse_bare_steps(self):
         steps = []
+        phase_ctx = None
         while True:
             self._skip_separators()
             if self.i >= self.n:
@@ -2010,7 +2113,20 @@ class _Parser(object):
             path = "steps[%d]" % idx
             st = self._parse_stmt(path, "steps")
             if st is not None:
-                steps.append(st)
+                if st.get("op") == "phase" and (st.get("owner") or "you") == "you":
+                    phase_ctx = st.get("phase")
+                    steps.append(st)
+                elif st.get("op") == "end" and phase_ctx != "End":
+                    # 2027-01-01 sugar: bare end without explicit phase End =
+                    # implicit [phase End, end]; the common shorthand.
+                    _line = self.line_map.get("steps[%d]" % idx, self._loc(0))
+                    self._shift_top_paths_from(idx)
+                    self.line_map["steps[%d]" % idx] = _line
+                    steps.append({"op": "phase", "phase": "End"})
+                    steps.append(st)
+                    phase_ctx = "End"
+                else:
+                    steps.append(st)
         return steps
 
     # -------------------------------------------------- nested bare resume
@@ -2097,7 +2213,7 @@ class _Parser(object):
                 entry["column"] = col
                 if st.get("op") == "phase":
                     return [entry] + self._scope_chain_entries(
-                        st.get("steps") or [], path + ".steps")
+                        st.get("pre_steps") or [], path + ".pre_steps")
                 return [entry] + self._scope_chain_entries(
                     st.get("follow") or [], path + ".follow")
             op = st.get("op")
@@ -2200,14 +2316,9 @@ class _Parser(object):
             self._end_statement()
             return
         if word == "auto" and self._peek() == "{":
-            self._add_node("auto", "", start)
-            self.i += 1
-            auto = self._parse_auto_block()
-            self._expect_close_brace()
-            self._set_top("auto", auto, line, col, start)
-            self._finish_node("auto")
-            self._end_statement()
-            return
+            self._err("text_auto_removed",
+                      "auto 块已移除（2027-01-01）：机械默认由执行层无条件处理；"
+                      "非机械决策请写显式步骤或 chain", start, "flow.auto 不再存在")
         if word == "raw" and self._peek() != ":":
             val = self._parse_value(False)
             if not isinstance(val, dict):
@@ -2570,6 +2681,50 @@ class _Parser(object):
             self._err("text_unbalanced", "chain 块缺少 }（遇到 %r）"
                       % self.src[pos:pos + 16], pos)
 
+    def _parse_phase_pre_steps(self, path, start, what):
+        """Parse the braced pre-transition chain block of phase/end (2027-01-01).
+
+        Braces mean "what to chain BEFORE entering this phase", not "steps
+        inside the phase".  Only chain / chain_pass / opp chain may appear
+        directly; in-phase actions are siblings AFTER the phase declaration.
+        """
+        steps = self._parse_steps("%s.pre_steps" % path, path, 0)
+        self._expect_close_brace()
+        for idx, st in enumerate(steps):
+            if self._is_phase_pre_stmt(st):
+                continue
+            spath = "%s.pre_steps[%d]" % (path, idx)
+            line, col = self.line_map.get(spath, self._loc(start))
+            code = FlowTextError(
+                "phase_pre_stmt_invalid",
+                "第 %d 行第 %d 列：%s 的花括号只能写转入前的连锁（chain 卡名 { effect {...} } / "
+                "opp chain / chain_pass）；%r 是阶段内行动，请写在 %s 声明的下一行平级步骤里"
+                % (line, col, what, st.get("op") if isinstance(st, dict) else "?",
+                   what),
+                line=line, column=col,
+                snippet=self._snippet_at(line),
+                reason=("phase/end 花括号=转入前 pre-chain；阶段内行动（activate/summon/"
+                        "select_card/...）必须写为 phase 声明之后的平级步骤"),
+                path=spath)
+            raise code
+        return steps
+
+    @staticmethod
+    def _is_phase_pre_stmt(step):
+        if not isinstance(step, dict):
+            return False
+        op = step.get("op")
+        if op in ("chain", "chain_pass"):
+            return True
+        if op == "scope":
+            inner = step.get("steps")
+            if (isinstance(inner, list) and inner and isinstance(inner[0], dict)
+                    and inner[0].get("op") == "opponent"
+                    and isinstance(inner[0].get("match"), dict)
+                    and inner[0]["match"].get("kind") == "chain"):
+                return True
+        return False
+
     def _parse_phase(self, opp, path, parent, start):
         if opp:
             self._consume_word("opp")
@@ -2616,19 +2771,17 @@ class _Parser(object):
             if self._at_keyword("on_mismatch"):
                 self._err("text_syntax",
                           "on_mismatch 只用于 opp phase（对方时点未命中时 skip|interrupt）", self.i)
+        # 2027-01-01 instant phase semantics: braces are OPTIONAL and mean the
+        # pre-transition chain ("what to do before entering this phase").
         self._skip_inline()
-        if self._peek() != "{":
-            self._err("text_syntax", "phase %s 之后必须跟 { ... } 块（块内写该阶段要执行的步骤）" % canon,
-                      self.i)
-        self.i += 1
-        steps = self._parse_steps("%s.steps" % path, path, 0)
-        self._expect_close_brace()
-        if not steps:
-            self._err("empty_phase_block",
-                      "phase %s 块不能为空（{ } 里至少写一条可执行语句；只有 return unknown/注释也不合法）"
-                      % canon, start,
-                      "phase 块内需要有已承诺结构：chain 卡名 { effect {...} } 或 activate/summon 等动作 op")
-        step = {"op": "phase", "phase": canon, "steps": steps}
+        pre_steps = []
+        if self._peek() == "{":
+            self.i += 1
+            pre_steps = self._parse_phase_pre_steps(
+                path, start, ("opp phase " if opp else "phase ") + canon)
+        step = {"op": "phase", "phase": canon}
+        if pre_steps:
+            step["pre_steps"] = pre_steps
         if opp:
             step["owner"] = "opponent"
             if on_mismatch != "skip":
@@ -2637,6 +2790,24 @@ class _Parser(object):
         self._finish_node(path)
         self._end_statement()
         return step
+
+    def _parse_end(self, path, parent, start, word):
+        """`end` = the turn really ends (to the opponent's turn).
+
+        2027-01-01 (phase End / end split): entering End Phase is the separate
+        instant declaration `phase End`; a bare `end` with no preceding
+        `phase End` is sugar expanded to [phase End, end].  `end { ... }` is
+        no longer accepted: pre-End chains belong to `phase End { ... }`.
+        """
+        self._skip_inline()
+        if self._peek() == "{":
+            self._err(
+                "text_syntax",
+                "end 不再接受花括号：进入结束阶段写 `phase End`（转入前连锁写 `phase End { chain ... }`），"
+                "结束回合写 `end`；旧 `end { ... }` 迁移为 `phase End { ... }` + `end`",
+                self.i,
+                "phase End 是进入结束阶段；end 是回合真正结束")
+        return self._parse_plain_step(path, parent, start, word)
 
     def _parse_our_chain(self, path, parent, start, op_already=False):
         if not op_already:
@@ -2648,10 +2819,15 @@ class _Parser(object):
                 self.i += len("chain")
         self._add_node(path, parent, start)
         step = {"op": "chain"}
-        self._parse_header_fields(step, "chain", path, stop_chars="\n;{")
+        self._parse_header_fields(step, "chain", path, stop_chars="\n;{}")
         self._skip_inline()
         if self._peek() != "{":
-            self._err("text_syntax", "chain 之后必须跟 { ... } 块（连锁卡的 cost/effect 写在块内）")
+            # 2027-01-01 syntax simplification: `chain 卡名` without a block is
+            # a declaration of activation only (no explicit settlement steps).
+            self._register_step(path, step)
+            self._finish_node(path)
+            self._end_statement()
+            return step
         open_pos = self.i
         self.i += 1
         follow = []
@@ -2783,11 +2959,19 @@ class _Parser(object):
                 on_mismatch = mode
                 continue
             break
+        _save_nb = self.i
         self._skip_separators()
         if self._peek() != "{":
-            self._err("text_syntax", "opp 动作之后必须跟 { ... } 块（cost/chain/effect 是假设/应对内容）")
+            # 2027-01-01 syntax simplification: `opp chain 卡名` without a block
+            # is an opponent-action expectation only (no assumed cost/effect and
+            # no our executable response); `{` is optional for opp statements.
+            _noblock = True
+            self.i = _save_nb
+        else:
+            _noblock = False
         opp_open_pos = self.i
-        self.i += 1
+        if not _noblock:
+            self.i += 1
         match = {"kind": kind}
         for k in ("card", "card_id", "name_contains", "text_contains"):
             if k in step:
@@ -2800,6 +2984,17 @@ class _Parser(object):
             plan["card"] = match["card"]
         if "card_id" in match:
             plan["card_id"] = match["card_id"]
+        if _noblock:
+            scope = {"op": "scope", "steps": [{"op": "opponent", "match": match}]}
+            plan["cost"] = []
+            plan["effect"] = []
+            scope["opponent_plan"] = plan
+            if on_mismatch != "skip":
+                scope["on_mismatch"] = on_mismatch
+            self._register_step(path, scope)
+            self._finish_node(path)
+            self._end_statement()
+            return scope
         # cost (opponent assumption)
         words = self._peek_words(2)
         plan_cost = []
@@ -3013,10 +3208,10 @@ class _Parser(object):
         self._finish_node(path)
         return step
 
-    def _parse_our_spsummon_effect(self, path, parent, start):
-        """`spsummon_effect <card-ref> { body }` declaration macro (2027-01-01)."""
+    def _parse_our_spsummon(self, path, parent, start):
+        """`spsummon <card-ref> { body }` declaration macro (2027-01-01)."""
         self._add_node(path, parent, start)
-        step = {"op": "spsummon_effect"}
+        step = {"op": "spsummon"}
         pos_used = False
         while True:
             self._skip_inline()
@@ -3034,35 +3229,35 @@ class _Parser(object):
                     self.i += 1
                     self._skip_inline()
                     if w == "place":
-                        self._err("text_spsummon_effect_place_param_removed",
-                                  "spsummon_effect 不接受 place=... 参数；落位写成块内普通 place 步骤："
-                                  "spsummon_effect <卡> { place 5 } 或 place zone=monster column=5", save,
-                                  "spsummon_effect 落位写在块内，不是头部参数")
+                        self._err("text_spsummon_place_param_removed",
+                                  "spsummon 不接受 place=... 参数；落位写成块内普通 place 步骤："
+                                  "spsummon <卡> { place 5 } 或 place zone=monster column=5", save,
+                                  "spsummon 落位写在块内，不是头部参数")
                     if w in ("card", "card_id"):
                         if w in step:
                             self._err("text_duplicate_field", "字段 %s 重复" % w, save)
                         val = self._parse_value(False)
                         if w == "card_id":
                             if isinstance(val, bool) or not isinstance(val, int):
-                                self._err("text_spsummon_effect_card_invalid",
-                                          "spsummon_effect 的 card_id 必须是整数卡号", save)
+                                self._err("text_spsummon_card_invalid",
+                                          "spsummon 的 card_id 必须是整数卡号", save)
                         elif not isinstance(val, str) or not val.strip():
-                            self._err("text_spsummon_effect_card_invalid",
-                                      "spsummon_effect 的 card 必须是完整卡名字符串（不是列表/通配）", save)
+                            self._err("text_spsummon_card_invalid",
+                                      "spsummon 的 card 必须是完整卡名字符串（不是列表/通配）", save)
                         step[w] = val
                         continue
                     if w in ("names", "name_contains", "text_contains", "any", "when"):
-                        self._err("text_spsummon_effect_card_invalid",
-                                  "spsummon_effect 必须带具体卡 id/卡名（位置参数或 card=/card_id=），"
+                        self._err("text_spsummon_card_invalid",
+                                  "spsummon 必须带具体卡 id/卡名（位置参数或 card=/card_id=），"
                                   "不接受 %s= 的通配/列表/条件写法；宏是“写声明时选择已蕴含”，"
                                   "不知道召谁/要按条件选卡请退回普通 select_card 写法" % w, save)
-                    self._err("text_spsummon_effect_bad_field",
-                              "spsummon_effect 只接受卡指称（位置参数或 card=/card_id=）；"
+                    self._err("text_spsummon_bad_field",
+                              "spsummon 只接受卡指称（位置参数或 card=/card_id=）；"
                               "不接受 %s= 参数（落位写块内 place 步骤）" % w, save)
                 self.i = save
             if pos_used:
-                self._err("text_spsummon_effect_bad_field",
-                          "spsummon_effect 只接受一个卡指称（位置参数或 card=/card_id=）", save)
+                self._err("text_spsummon_bad_field",
+                          "spsummon 只接受一个卡指称（位置参数或 card=/card_id=）", save)
             # Positional card ref: quoted name / integer id / bare token.  A bare
             # card name may contain '=' (e.g. 闪刀姬=零露): read the raw token up
             # to whitespace / '{' instead of stopping at '='.
@@ -3070,8 +3265,8 @@ class _Parser(object):
             if _c == "\"":
                 val = self._parse_value(False)
                 if isinstance(val, bool) or not isinstance(val, str) or not val.strip():
-                    self._err("text_spsummon_effect_card_invalid",
-                              "spsummon_effect 的卡名必须是非空字符串（不能是列表/通配）", save)
+                    self._err("text_spsummon_card_invalid",
+                              "spsummon 的卡名必须是非空字符串（不能是列表/通配）", save)
             else:
                 _j = self.i
                 while _j < self.n and self.src[_j] not in " \t\r\n{;":
@@ -3079,32 +3274,32 @@ class _Parser(object):
                 _raw = self.src[self.i:_j]
                 self.i = _j
                 if not _raw:
-                    self._err("text_spsummon_effect_card_invalid",
-                              "spsummon_effect 的卡指称不能为空", save)
+                    self._err("text_spsummon_card_invalid",
+                              "spsummon 的卡指称不能为空", save)
                 if _raw.startswith("["):
-                    self._err("text_spsummon_effect_card_invalid",
-                              "spsummon_effect 必须写单张具体卡（整数卡号/完整卡名），不能写列表/通配；"
+                    self._err("text_spsummon_card_invalid",
+                              "spsummon 必须写单张具体卡（整数卡号/完整卡名），不能写列表/通配；"
                               "泛用选卡请退回普通 select_card 写法", save)
                 if re.fullmatch(r"-?[0-9]+", _raw):
                     val = int(_raw)
                 else:
                     val = _raw
             if isinstance(val, bool) or not isinstance(val, (str, int)):
-                self._err("text_spsummon_effect_card_invalid",
-                          "spsummon_effect 的卡指称必须是整数卡号或完整卡名（不能是列表/通配）；收到 %r" % (val,), save)
+                self._err("text_spsummon_card_invalid",
+                          "spsummon 的卡指称必须是整数卡号或完整卡名（不能是列表/通配）；收到 %r" % (val,), save)
             if isinstance(val, str) and not val.strip():
-                self._err("text_spsummon_effect_card_invalid",
-                          "spsummon_effect 的卡名不能为空", save)
+                self._err("text_spsummon_card_invalid",
+                          "spsummon 的卡名不能为空", save)
             step["card" if isinstance(val, str) else "card_id"] = val
             pos_used = True
         if "card" not in step and "card_id" not in step:
             self._err("text_spsummon_missing_card",
-                      "spsummon_effect 缺少卡指称：写 spsummon_effect <整数卡号|完整卡名> { ... }"
+                      "spsummon 缺少卡指称：写 spsummon <整数卡号|完整卡名> { ... }"
                       "（或 card_id=<整数>/card=\"<卡名>\"）；不知道召谁时用普通 select_card 写法", start)
         self._skip_inline()
         if self._peek() != "{":
-            self._err("text_spsummon_effect_missing_body",
-                      "spsummon_effect 之后必须跟 { ... } 块；空块 {} = 不发动可选登场诱发"
+            self._err("text_spsummon_missing_body",
+                      "spsummon 之后必须跟 { ... } 块；空块 {} = 不发动可选登场诱发"
                       "（要发动写 chain <被召唤卡> { effect { ... } }）", self.i)
         self.i += 1
         self._push_res_scope("macro_body")
@@ -3113,7 +3308,7 @@ class _Parser(object):
             while True:
                 self._skip_separators()
                 if self.i >= self.n:
-                    self._err("text_unbalanced", "spsummon_effect 块缺少 }", self.i)
+                    self._err("text_unbalanced", "spsummon 块缺少 }", self.i)
                 if self.src[self.i] == "}":
                     break
                 jpath = "%s.follow[%d]" % (path, len(follow))
@@ -3134,14 +3329,14 @@ class _Parser(object):
             elif _op in ("chain", "effect_yes", "effect_no"):
                 _has_trig = True
         if len(_place_nodes) > 1:
-            self._err("text_spsummon_effect_place_duplicate",
-                      "spsummon_effect 块内只能写一条 place 落位步骤（落位是声明，不是多次断言）",
-                      _place_nodes[1], "spsummon_effect 块内 place 落位重复")
+            self._err("text_spsummon_place_duplicate",
+                      "spsummon 块内只能写一条 place 落位步骤（落位是声明，不是多次断言）",
+                      _place_nodes[1], "spsummon 块内 place 落位重复")
         if _has_pass and _has_trig:
-            self._err("text_spsummon_effect_contradiction",
+            self._err("text_spsummon_contradiction",
                       "pass 表示不发动全部可选登场诱发，不能与 chain/effect_yes/effect_no 同写；"
                       "要发动就别写 pass（显式 effect_no 也不能与 pass 同写）", start,
-                      "spsummon_effect 块内 pass 与发动声明矛盾")
+                      "spsummon 块内 pass 与发动声明矛盾")
         self.i += 1
         if follow:
             step["follow"] = follow
@@ -3150,7 +3345,7 @@ class _Parser(object):
         return step
 
     def _parse_macro_body_stmt(self, path, parent, follow):
-        """One top-level statement of a spsummon_effect body (place/pass/effect_*/chain)."""
+        """One top-level statement of a spsummon body (place/pass/effect_*/chain)."""
         self._skip_inline()
         start = self.i
         word = self._read_ident()
@@ -3164,18 +3359,18 @@ class _Parser(object):
             st = self._parse_our_chain(path, parent, start)
             follow.append(st)
             return
-        self._err("text_spsummon_effect_scope_denied",
-                  "spsummon_effect 块顶只允许 place / pass / effect_yes / effect_no / "
+        self._err("text_spsummon_scope_denied",
+                  "spsummon 块顶只允许 place / pass / effect_yes / effect_no / "
                   "chain <被召唤卡> { effect { ... } }；%r 应写在 chain 的 effect{} 内"
                   "（被召唤卡触发结算步骤），或写在外层 effect 的宏之外（特召源自己的步骤）" % word,
-                  start, "spsummon_effect 块内语句超出被召唤卡登场触发窗口")
+                  start, "spsummon 块内语句超出被召唤卡登场触发窗口")
 
     def _parse_return_stmt(self):
         if self._plan_depth > 0:
             self._err("text_syntax", "opp 的假设块（cost/effect）内不允许 return unknown")
         if self._res_stack and self._res_stack[-1] == "macro_body":
-            self._err("text_spsummon_effect_scope_denied",
-                      "spsummon_effect 块顶不能写 return unknown；未知截断只能写在 chain 的 effect{} 内"
+            self._err("text_spsummon_scope_denied",
+                      "spsummon 块顶不能写 return unknown；未知截断只能写在 chain 的 effect{} 内"
                       "（作为该块最后一条语句）", self.i,
                       "return unknown 只能写在产生未知的 chain effect{} 内")
         if self._res_scope <= 0:
@@ -3293,18 +3488,38 @@ class _Parser(object):
         self._skip_inline()
         start = self.i
         word = self._read_ident()
-        if word == "spsummon_effect":
+        if word == ("spsummon" + "_effect"):
+            # 2027-01-01 rename: the old macro name is rejected with a hint.
+            self._err("text_legacy_op_name",
+                      "spsummon" + "_effect 已改名为 spsummon：请写 spsummon <卡号|卡名> { ... }"
+                      "（在 activate/chain 的 effect{} 内）；顶层召唤特召仍写 spsummon <卡>",
+                      start, "spsummon" + "_effect 是旧名；effect{} 内请用 spsummon")
+        if word == "spsummon" and self._plan_depth == 0 and self._res_stack \
+                and self._res_stack[-1] == "effect":
             # 2027-01-01 declaration macro: only inside an action/chain effect{}
             # (control-flow blocks inside it are transparent; nested macros live
-            # in the chain effect{}).
-            if self._plan_depth > 0 or not self._res_stack or self._res_stack[-1] != "effect":
-                self._err("text_spsummon_effect_scope_denied",
-                          "spsummon_effect 只能写在触发效果特殊召唤的 activate/chain 的 effect{} 内"
+            # in the chain effect{}).  Outside effect{} a bare `spsummon` is the
+            # primitive select_idle special summon.
+            return self._parse_our_spsummon(path, parent, start)
+        if word == "spsummon":
+            # 2027-01-01 rename: the macro token is now the same `spsummon`
+            # as the primitive.  In a non-effect context a `{` on the same
+            # statement means macro syntax (e.g. inside cost{}/opp plan/phase
+            # pre block) -> report the actionable scope error instead of a
+            # generic primitive-block positional error.
+            _nl = self.src.find("\n", self.i)
+            if _nl < 0:
+                _nl = self.n
+            _sc = self.src.find(";", self.i, _nl)
+            if _sc >= 0:
+                _nl = _sc
+            if "{" in self.src[self.i:_nl]:
+                self._err("text_spsummon_scope_denied",
+                          "spsummon 宏只能写在触发效果特殊召唤的 activate/chain 的 effect{} 内"
                           "（含其中 if/while/branch 子块，或 chain effect 内的嵌套）；"
                           "不能写在顶层/phase 直接层/cost{}/opp 假设块，也不能直接写在另一个 "
-                          "spsummon_effect 的块顶（嵌套请写进其 chain 的 effect{}）", start,
-                          "spsummon_effect 缺少外层 activate/chain effect{} 作用域")
-            return self._parse_our_spsummon_effect(path, parent, start)
+                          "spsummon 的块顶；不知道召谁时用普通 select_card 写法",
+                          start, "spsummon 宏缺少外层 activate/chain effect{} 作用域")
         if word == "return":
             self.i = start
             self._parse_return_stmt()
@@ -3318,19 +3533,15 @@ class _Parser(object):
             if _w and _w[0] == "phase":
                 # 2027-01-01 `opp phase <name> { ... }`: phase anchor owned by
                 # the opponent (matches the opponent entering that phase).
-                if not self._is_top_level(path, parent):
-                    self._err("phase_not_allowed_here",
-                              "opp phase 块只能写在顶层语句序列（不能写进 if/while/chain/"
-                              "activate/scope 等块内）", start)
+                # 2027-01-01 instant phase: declarations may appear inside control
+                # flow (nested end sugar inserts phase End).
                 self.i = start
                 return self._parse_phase(True, path, parent, start)
             self.i = start
             return self._parse_opp_action(path, parent, start)
         if word == "phase":
-            if not self._is_top_level(path, parent):
-                self._err("phase_not_allowed_here",
-                          "phase 块只能写在顶层语句序列（不能写进 if/while/branch/chain/"
-                          "activate/scope/opp 等块内）；首期只支持顶层", start)
+            # 2027-01-01 instant phase: declarations may appear inside control
+            # flow (nested end sugar inserts phase End).
             return self._parse_phase(False, path, parent, start)
         if word == "auto":
             # 2027-01-01 r12 sky-03: an `auto { ... }` block written after the
@@ -3339,12 +3550,9 @@ class _Parser(object):
             # auto body.  `auto` is a leading mechanical declaration only.
             self._skip_inline()
             if self._peek() in ("{", ":"):
-                self._err(
-                    "text_auto_block_not_leading",
-                    "auto 块只能写在文件前导（所有步骤之前），不能写在步骤之后或嵌套块内；"
-                    "请把 auto { ... } 移到文件最前面（第一条步骤之前）",
-                    start,
-                    "auto 是文件前导的机械默认声明；写在步骤之后不会被当作 auto 块")
+                self._err("text_auto_removed",
+                          "auto 块已移除（2027-01-01）：机械默认由执行层无条件处理；"
+                          "非机械决策请写显式步骤或 chain", start, "flow.auto 不再存在")
             self.i = start
         if word == "raw":
             self._add_node(path, parent, start)
@@ -3375,6 +3583,10 @@ class _Parser(object):
         if word == "repeat":
             self._err("text_removed_op", "repeat 已从书写层移除；请展开重复步骤或改用 while <条件> max_iters=N", start,
                       "repeat 不属于 3.0 文本；JSON 旧步骤可用 raw {...} 保留")
+        if word == "end":
+            # 2027-01-01: end / end { pre-chain } are statically known from the
+            # following brace; both are the instant transition into End Phase.
+            return self._parse_end(path, parent, start, word)
         if word in _HEADER_OPS:
             return self._parse_our_action(path, parent, start, word)
         if word == "chain":
@@ -3429,9 +3641,10 @@ class _Parser(object):
                 if op in ("while", "repeat"):
                     walk(step.get("steps"))
                 if op == "phase":
-                    # 2027-01-01: phase blocks hold top-level steps; static
-                    # auto-only fallback declarations must reach them too.
-                    walk(step.get("steps"))
+                    # 2027-01-01 instant phase: the braced content is the
+                    # pre-transition chain; siblings after the declaration are
+                    # walked by the enclosing sequence.
+                    walk(step.get("pre_steps"))
 
         walk(doc.get("steps"))
 
@@ -3672,6 +3885,10 @@ class _Serializer(object):
         # the last follow list (last action effect) as a legal fallback.
         self._container_len = {}
         self._last_follow = None
+        # 2027-01-01 macro op rename: a `spsummon` inside an activate/chain
+        # effect context is the effect-spsummon macro (serialized with its
+        # macro body braces); a top-level spsummon is the primitive.
+        self._macro_ids = self._collect_macro_ids(doc)
         self.return_container = None
         try:
             self._scan_containers(doc)
@@ -3685,6 +3902,33 @@ class _Serializer(object):
                 self.return_container = rc
         except Exception:
             self.return_container = None
+
+    def _collect_macro_ids(self, doc):
+        ids = set()
+
+        def walk(steps, action):
+            if not isinstance(steps, list):
+                return
+            for st in steps:
+                if not isinstance(st, dict):
+                    continue
+                if st.get("op") == "spsummon" and action is not None:
+                    ids.add(id(st))
+                nxt = st if st.get("op") in ("activate", "chain") else action
+                for key in ("follow", "then", "else", "steps", "pre_steps", "default"):
+                    if isinstance(st.get(key), list):
+                        walk(st.get(key), nxt)
+                for case in st.get("cases") or []:
+                    if isinstance(case, dict):
+                        walk(case.get("steps"), nxt)
+                if st.get("op") == "scope" and isinstance(st.get("opponent_plan"), dict):
+                    for key in ("cost", "effect"):
+                        if isinstance(st["opponent_plan"].get(key), list):
+                            walk(st["opponent_plan"][key], nxt)
+
+        if isinstance(doc, dict):
+            walk(doc.get("steps"), None)
+        return ids
 
     def _scan_containers(self, doc):
         """Record list lengths of every emitted container + last follow list."""
@@ -3713,8 +3957,10 @@ class _Serializer(object):
                             walk_list(case.get("steps") or [],
                                       "%s.cases[%d].steps" % (p, ci))
                     walk_list(st.get("default") or [], p + ".default")
-                elif op in ("scope", "phase"):
+                elif op == "scope":
                     walk_list(st.get("steps") or [], p + ".steps")
+                elif op == "phase":
+                    walk_list(st.get("pre_steps") or [], p + ".pre_steps")
                 if op == "scope" and isinstance(st.get("opponent_plan"), dict):
                     plan = st.get("opponent_plan") or {}
                     for key in ("cost", "effect"):
@@ -3797,7 +4043,9 @@ class _Serializer(object):
             out.extend(self.comments(path, "after", indent))
             return out
         try:
-            if op in _HEADER_OPS:
+            if op == "spsummon" and id(step) in getattr(self, "_macro_ids", set()):
+                out = self._macro_block(step, path, indent)
+            elif op in _HEADER_OPS:
                 out = self._action_group(step, path, indent)
             elif op == "chain":
                 out = self._chain_block(step, path, indent)
@@ -3816,8 +4064,13 @@ class _Serializer(object):
         return out
 
     def _phase_block(self, step, path, indent):
-        """Serialize own/opponent phase-anchor blocks (2027-01-01)."""
-        if any(k not in ("op", "phase", "steps", "owner", "on_mismatch", "note")
+        """Serialize an instant phase declaration (2027-01-01).
+
+        `phase X` = switch to X (time point).  `phase X { ... }` = pre-transition
+        chain BEFORE entering X.  In-phase actions are siblings after the
+        declaration and are emitted by the normal sequence serializer.
+        """
+        if any(k not in ("op", "phase", "pre_steps", "owner", "on_mismatch", "note")
                for k in step):
             return None
         if step.get("phase") not in _PHASE_NAMES:
@@ -3830,8 +4083,8 @@ class _Serializer(object):
                 return None
         elif step.get("on_mismatch") not in (None, "skip"):
             return None
-        steps = step.get("steps")
-        if not isinstance(steps, list) or not steps:
+        pre = step.get("pre_steps")
+        if pre is not None and not isinstance(pre, list):
             return None
         inline_ann = bool(self.anns.get(path, {}).get("inline"))
         note_sfx = self.note_suffix(step, inline_ann)
@@ -3839,9 +4092,59 @@ class _Serializer(object):
         if (note_sfx == "" and isinstance(step.get("note"), str) and step.get("note")
                 and inline_ann):
             out.append(" " * indent + "# @note: " + step["note"])
-        out.append(" " * indent + _phase_header_text(step) + " {"
-                   + self.inline_comments(path) + note_sfx)
-        out.extend(self._emit_children(steps, "%s.steps" % path, 0, indent + 2))
+        if pre:
+            out.append(" " * indent + _phase_header_text(step) + " {"
+                       + self.inline_comments(path) + note_sfx)
+            out.extend(self._emit_children(pre, "%s.pre_steps" % path, 0, indent + 2))
+            out.append(" " * indent + "}")
+        else:
+            out.append(" " * indent + _phase_header_text(step)
+                       + self.inline_comments(path) + note_sfx)
+        out.extend(self.comments(path, "after", indent))
+        return out
+
+    def _end_block(self, step, path, indent):
+        """Serialize `end { ... }` (pre-transition chain before End Phase)."""
+        if any(k not in ("op", "pre_steps", "note") for k in step):
+            return None
+        pre = step.get("pre_steps")
+        if not isinstance(pre, list) or not pre:
+            return None
+        inline_ann = bool(self.anns.get(path, {}).get("inline"))
+        note_sfx = self.note_suffix(step, inline_ann)
+        out = self.comments(path, "before", indent)
+        if (note_sfx == "" and isinstance(step.get("note"), str) and step.get("note")
+                and inline_ann):
+            out.append(" " * indent + "# @note: " + step["note"])
+        out.append(" " * indent + "end {" + self.inline_comments(path) + note_sfx)
+        out.extend(self._emit_children(pre, "%s.pre_steps" % path, 0, indent + 2))
+        out.append(" " * indent + "}")
+        out.extend(self.comments(path, "after", indent))
+        return out
+
+    def _macro_block(self, step, path, indent):
+        """Serialize an effect-spsummon macro: `spsummon <card> { body }`.
+
+        2027-01-01: the macro op is `spsummon` inside an activate/chain effect
+        context (the same token is the primitive select_idle special summon at
+        top level).  An empty body {} is kept: it means "do not activate the
+        optional summon trigger" (comment it in the flow)."""
+        if any(k not in ("op", "card", "card_id", "follow", "note") for k in step):
+            return None
+        _f = step.get("follow")
+        if _f is not None and not isinstance(_f, list):
+            return None
+        text = self._fields_text(step, "spsummon", ("card", "card_id"))
+        if text is None:
+            return None
+        inline_ann = bool(self.anns.get(path, {}).get("inline"))
+        note_sfx = self.note_suffix(step, inline_ann)
+        out = self.comments(path, "before", indent)
+        if (note_sfx == "" and isinstance(step.get("note"), str) and step.get("note")
+                and inline_ann):
+            out.append(" " * indent + "# @note: " + step["note"])
+        out.append(" " * indent + text + " {" + self.inline_comments(path) + note_sfx)
+        out.extend(self._emit_children(_f or [], "%s.follow" % path, 0, indent + 2))
         out.append(" " * indent + "}")
         out.extend(self.comments(path, "after", indent))
         return out
@@ -3931,9 +4234,23 @@ class _Serializer(object):
         return out
 
     def _chain_block(self, step, path, indent):
-        if "follow" in step and step.get("follow") == []:
-            return None
         _follow = step.get("follow")
+        _follow_empty = (_follow is None) or (isinstance(_follow, list) and not _follow)
+        if _follow_empty:
+            # 2027-01-01 syntax simplification: no block = declaration of
+            # activation only (no explicit settlement steps).
+            text = self._fields_text(step, "chain", ("card", "card_id"))
+            if text is None:
+                return None
+            inline_ann = bool(self.anns.get(path, {}).get("inline"))
+            note_sfx = self.note_suffix(step, inline_ann)
+            out = self.comments(path, "before", indent)
+            if (note_sfx == "" and isinstance(step.get("note"), str) and step.get("note")
+                    and inline_ann):
+                out.append(" " * indent + "# @note: " + step["note"])
+            out.append(" " * indent + text + self.inline_comments(path) + note_sfx)
+            out.extend(self.comments(path, "after", indent))
+            return out
         if (isinstance(_follow, list) and _follow and isinstance(_follow[0], dict)
                 and _follow[0].get("op") == "__resume__"):
             text = self._fields_text(step, "chain", ("card", "card_id"))
@@ -4031,6 +4348,11 @@ class _Serializer(object):
             return None
         out = self.comments(path, "before", indent)
         out.append(" " * indent + text + " {" + self.inline_comments(path))
+        if not cost and not steps[1:] and not effect:
+            # no block content at all: declaration only, omit the empty braces
+            out[-1] = " " * indent + text + self.inline_comments(path)
+            out.extend(self.comments(path, "after", indent))
+            return out
         if cost:
             out.append(" " * indent + "  cost {")
             out.extend(self._emit_children(cost, "%s.opponent_plan.cost" % path, 0, indent + 4))
@@ -4208,11 +4530,8 @@ class _Serializer(object):
                 else:
                     lines.extend(self._top_line(k, "%s: %s" % (k, _fmt_value(v))))
             elif k == "auto":
-                block = self._render_auto(k, v)
-                if block is None:
-                    lines.extend(self._top_line(k, "auto: " + _fmt_value(v)))
-                else:
-                    lines.extend(block)
+                # 2027-01-01: flow.auto removed; never serialize it.
+                continue
             elif k == "steps":
                 if not isinstance(v, list):
                     lines.extend(self._top_line(k, "steps: " + _fmt_value(v)))
@@ -4449,11 +4768,7 @@ class _Serializer(object):
         # 2027-01-01 T1: header document comments (doc.meta) render before auto
         # so flow_to_text parse round-trips meta with the same canonical doc.
         lines.extend(_header_meta_lines(doc.get("meta")))
-        auto = doc.get("auto")
-        if isinstance(auto, dict) and auto:
-            block = self._render_auto("auto", auto)
-            if block is not None:
-                lines.extend(block)
+        # 2027-01-01: flow.auto removed; nothing to render here.
         for key in ("response", "phase_policy"):
             val = doc.get(key)
             if isinstance(val, dict) and val:
@@ -4505,8 +4820,32 @@ def flow_to_text(doc):
     if not isinstance(doc, dict):
         raise FlowTextError("text_syntax", "flow_to_text 需要 JSON 对象", 1, 1, "",
                             "flow 文档顶层必须是对象")
+    # 2027-01-01 phase End / end: a canonical bare `end` is sugar-expanded at
+    # compile/parse time, so the rendered text always carries the explicit
+    # `phase End` step.  Without this the first parse would add it and the
+    # rendered text would no longer round-trip.
+    doc = copy.deepcopy(doc)
+    _expand_end_sugar_top(doc)
     ser = _Serializer(doc)
     return ser.render_bare()
+
+
+def _expand_end_sugar_top(doc):
+    steps = doc.get("steps") if isinstance(doc, dict) else None
+    if not isinstance(steps, list):
+        return
+    ctx = None
+    i = 0
+    while i < len(steps):
+        st = steps[i]
+        if isinstance(st, dict):
+            if st.get("op") == "phase" and (st.get("owner") or "you") == "you":
+                ctx = st.get("phase")
+            elif st.get("op") == "end" and ctx != "End":
+                steps.insert(i, {"op": "phase", "phase": "End"})
+                ctx = "End"
+                i += 1
+        i += 1
 
 
 def text_version_of(text):

@@ -32,7 +32,7 @@ def flow_doc_sha256(doc):
 def _dsl_map_for(text, doc=None):
     """line_map when *text* is a ygo-flow-text/3.0 source; None for JSON.
 
-    2027-01-01 spsummon_effect: when *doc* is a macro-expanded document, the
+    2027-01-01 spsummon: when *doc* is a macro-expanded document, the
     original source text's line_map no longer matches its paths; the expansion
     registers its remapped line_map keyed by (text sha, doc sha).
     """
@@ -506,6 +506,30 @@ def entry_skeleton_check(skeleton, ctx, card_db=None):
             continue
         want_tp = "opponent" if owner == "opponent" else "you"
         if got != want or tp != want_tp:
+            # 2027-01-01 instant phase: when a phase header is followed by an
+            # action header, the entry is inside that phase's action scope
+            # (pre_steps chain or an in-phase sibling).  For pre_steps the
+            # engine has not reached the declared phase yet (obs is the previous
+            # phase, e.g. phase Main1 { chain ... } entered at Draw/Standby).
+            # Treat a same-owner earlier logical phase as phase context; the
+            # in-flight action itself is still proven below by live evidence.
+            _allow_ctx = False
+            try:
+                _after = [e for e in sk[i + 1:]
+                          if str(e.get("op") or "") not in ("", "phase")]
+                _ranks = getattr(flow_engine, "_PHASE_RANK", {})
+                if (_after and tp == want_tp and got in _ranks
+                        and want in _ranks and _ranks[got] <= _ranks[want]):
+                    _allow_ctx = True
+            except Exception:
+                _allow_ctx = False
+            if _allow_ctx:
+                if "phase_surface" not in evidence:
+                    evidence.append("phase_surface")
+                if "phase_pre_context" not in evidence:
+                    evidence.append("phase_pre_context")
+                checked += 1
+                continue
             msg = ("entry_skeleton_mismatch[%d]: \u9aa8\u67b6 phase \u5934 %s \u4e0e\u5f53\u524d\u9636\u6bb5\u8868\u9762\u4e0d\u7b26\uff1a"
                    "obs.phase=%s\uff08\u903b\u8f91 %s\uff09turn_player=%s\uff1b\u5f53\u524d prompt=%s\u3002"
                    "\u8bf7\u628a entry \u6362\u5230\u5f53\u524d\u786e\u5b9e\u5728\u98de\u7684\u52a8\u4f5c/\u9636\u6bb5\u5185\u90e8\uff08\u6216\u5220\u6389 resume \u91cd\u65b0\u89c4\u5212\uff09"
@@ -819,6 +843,11 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
     # deck keeps it and validate_flow still checks the mismatch.
     if isinstance(doc, dict) and not doc.get("deck") and deck:
         doc["deck"] = deck
+    # 2027-01-01 phase End/end split: bare `end` (no preceding explicit
+    # `phase End`) expands to phase End + end at compile time (idempotent for
+    # text sources already expanded by the parser).
+    if isinstance(doc, dict):
+        flow_engine.expand_end_sugar(doc)
     # 2027-01-01 T1: resolve @cards names to canonical ids before the doc hash
     # is taken (so sha covers the canonical meta the library will store).
     if isinstance(doc, dict) and isinstance(doc.get("meta"), dict):
@@ -826,7 +855,7 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
             flow_engine.normalize_flow_meta_cards(doc.get("meta"), card_db)
         except Exception:
             pass
-    # 2027-01-01 spsummon_effect macro expansion (compile-time only).  The
+    # 2027-01-01 spsummon macro expansion (compile-time only).  The
     # resolver (managers pass flow_macro.make_resolver) expands the macro into
     # canonical ops on the current snapshot (verified) or a static preview
     # (verified=false, not installable), and runs the legacy-flat gate for
@@ -847,9 +876,9 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
                 "opponent_response": opponent_response, "legacy_gate": legacy_gate})
         except Exception as exc:
             _macro_res = {"ok": False, "doc": None, "line_map": None,
-                          "errors": [{"code": "spsummon_effect_unresolved",
-                                      "message": "spsummon_effect 宏解析器异常：" + type(exc).__name__,
-                                      "reason": "spsummon_effect 宏解析器异常"}],
+                          "errors": [{"code": "spsummon_unresolved",
+                                      "message": "spsummon 宏解析器异常：" + type(exc).__name__,
+                                      "reason": "spsummon 宏解析器异常"}],
                           "warnings": [], "macro_expansion": None, "verified": False}
     elif _has_macro:
         _macro_res = flow_macro.expand_static(doc, card_db=card_db, text=text, line_map=line_map)
@@ -874,9 +903,9 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
         else:
             _me = list(_macro_res.get("errors") or [])
             if not _me:
-                _me = [{"code": "spsummon_effect_unresolved",
-                        "message": "spsummon_effect 宏展开失败（无错误详情）",
-                        "reason": "spsummon_effect 宏展开失败"}]
+                _me = [{"code": "spsummon_unresolved",
+                        "message": "spsummon 宏展开失败（无错误详情）",
+                        "reason": "spsummon 宏展开失败"}]
             try:
                 if line_map is not None:
                     _me = flow_text.attach_locations(_me, text, line_map)
@@ -1012,10 +1041,10 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
     if require_verified and out.get("macro_expansion") is not None and not out.get("macro_verified"):
         out["ok"] = False
         out["errors"] = (list(out.get("errors") or []) + [{
-            "code": "spsummon_effect_unverified",
-            "message": "spsummon_effect 宏还没有在当前对局快照上完成引擎引导展开（仅静态预览），不能提交/安装；"
+            "code": "spsummon_unverified",
+            "message": "spsummon 宏还没有在当前对局快照上完成引擎引导展开（仅静态预览），不能提交/安装；"
                        "请先用有当前快照的 compile/dryrun 验证，或改用显式 select_card/place/effect_*/chain 写法",
-            "reason": "spsummon_effect 宏未由真实引擎验证"}])[:40]
+            "reason": "spsummon 宏未由真实引擎验证"}])[:40]
     return out
 
 

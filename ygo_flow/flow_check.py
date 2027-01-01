@@ -84,8 +84,10 @@ def _index_steps(steps, prefix, out):
         elif op == "scope":
             _index_steps(step.get("steps"), path + ".steps", out)
         elif op == "phase":
-            # 2027-01-01 phase anchor: its steps are primitives too.
-            _index_steps(step.get("steps"), path + ".steps", out)
+            # 2027-01-01 instant phase: pre-transition chains only.
+            _index_steps(step.get("pre_steps"), path + ".pre_steps", out)
+        elif op == "end" and isinstance(step.get("pre_steps"), list):
+            _index_steps(step.get("pre_steps"), path + ".pre_steps", out)
         elif op in flow_engine.PRIMITIVE_OPS:
             out[path] = len(out) + 1
 
@@ -234,6 +236,7 @@ class _Check(object):
     def _walk(self, steps, prefix, st, strict, depth):
         if not isinstance(steps, list) or depth > 12:
             return
+        after_phase_at = None
         for i, step in enumerate(steps):
             path = "%s[%d]" % (prefix, i)
             op = step.get("op") if isinstance(step, dict) else None
@@ -318,27 +321,53 @@ class _Check(object):
                         "message": "[scope 内条件性步骤] " + str(e.get("message") or "")})
                 continue
             if op == "phase":
-                # 2027-01-01 phase anchor: the block may execute later (or not at
-                # this prompt).  Walk its steps conservatively: hard errors are
-                # downgraded to warnings (same policy as conditionally executed
-                # scope steps).
+                # 2027-01-01 instant phase: the braced pre_steps run BEFORE the
+                # transition; the plain sibling steps after the declaration run
+                # in the declared phase.  Both are conditional for the static
+                # current-observation resource check -> hard errors downgraded.
                 self.warn_once("phase_anchor_conditional",
-                               "phase 块是执行锚点（不是安装条件）：块内步骤只在阶段/决策面命中时执行；"
-                               "静态检查按条件分支保守处理")
+                               "phase 是瞬时转阶段声明（不是安装条件）：转入前 pre_steps 与"
+                               "声明后的平级步骤都在该阶段才执行；静态检查按条件分支保守处理")
                 before = len(self.errors)
                 branch = copy.deepcopy(st)
-                self._walk(step.get("steps"), path + ".steps", branch, strict, depth + 1)
+                self._walk(step.get("pre_steps"), path + ".pre_steps", branch, strict, depth + 1)
                 new_errs = self.errors[before:]
                 del self.errors[before:]
                 for e in new_errs:
                     self.warnings.append({
                         "step": e.get("step"), "path": e.get("path"),
                         "code": e.get("code"),
-                        "message": "[phase 内条件性步骤] " + str(e.get("message") or "")})
+                        "message": "[phase 转入前条件性步骤] " + str(e.get("message") or "")})
+                if after_phase_at is None:
+                    after_phase_at = len(self.errors)
+                continue
+            if op == "end" and isinstance(step.get("pre_steps"), list):
+                # pre-transition chain before End Phase: conditional like phase.
+                before = len(self.errors)
+                branch = copy.deepcopy(st)
+                self._walk(step.get("pre_steps"), path + ".pre_steps", branch, strict, depth + 1)
+                new_errs = self.errors[before:]
+                del self.errors[before:]
+                for e in new_errs:
+                    self.warnings.append({
+                        "step": e.get("step"), "path": e.get("path"),
+                        "code": e.get("code"),
+                        "message": "[end 转入前条件性步骤] " + str(e.get("message") or "")})
+                st["phase"] = "end"
                 continue
             if op not in flow_engine.PRIMITIVE_OPS:
                 continue
             self._primitive(step, path, st, strict)
+        if after_phase_at is not None and len(self.errors) > after_phase_at:
+            # Steps following a phase declaration run only once that phase is
+            # reached -> downgrade their static errors to warnings.
+            moved = self.errors[after_phase_at:]
+            del self.errors[after_phase_at:]
+            for e in moved:
+                self.warnings.append({
+                    "step": e.get("step"), "path": e.get("path"),
+                    "code": e.get("code"),
+                    "message": "[phase 后条件性步骤] " + str(e.get("message") or "")})
 
     def _warn_once_path(self, code, path, message):
         key = ("W", code, path)

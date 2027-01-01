@@ -41,7 +41,7 @@
       "id": "ygo-flow-dsl-syntax",
       "file": "ygo-flow-dsl/references/syntax-core.md",
       "name": "flow DSL 分册：完整语法与错误码",
-      "description": "ygo-flow-dsl 分册：词法/全部 op 与字段/auto/断言/头注释 meta/spsummon_effect 宏/错误码表；不熟语法或报 text_*/unknown_op 时 load_skill",
+      "description": "ygo-flow-dsl 分册：词法/全部 op 与字段/auto/断言/头注释 meta/spsummon 宏/错误码表；不熟语法或报 text_*/unknown_op 时 load_skill",
       "kind": "general",
       "mode": "manual",
       "keywords": [],

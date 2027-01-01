@@ -22,10 +22,6 @@
 # @axis: <axis_id>
 # @when: {"phase_in": ["Main1"]}
 
-auto {
-  select_card count=min
-}
-
 activate <检索源卡号>
 effect {
   select_card <核心动点卡号> count=1

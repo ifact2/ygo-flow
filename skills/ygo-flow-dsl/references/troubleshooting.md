@@ -15,21 +15,21 @@
 5. r13 教训：sky-20 在 18:28:16 `prompt_mismatch` 只拿到 `step` JSON，没有行号，模型花了 18:29:30–18:30:35 约 138s 读取/推断到底是多步 effect 里的哪一行，随后整份重写；现在事件/提示会直接标 `第 20 行（steps[2].follow[1].op）｜ 片段: select_card 63166095 count=1 zone=grave` 之类的精确位置。
 
 ## 案例 0.2（2027-01-01）效果特召旧平铺 / 宏未验证
-**报错**：`spsummon_legacy_flat_rejected`（带 `line`/`column`/`snippet`/`suggestion`；`legacy_code=spsummon_effect_required`）或 `spsummon_effect_unverified`。
+**报错**：`spsummon_legacy_flat_rejected`（带 `line`/`column`/`snippet`/`suggestion`；`legacy_code=spsummon_required`）或 `spsummon_unverified`。
 - 旧平铺：在 `activate X` / `chain X` 的 `effect{}` 里直接写了被效果特召卡的目标 `select_card`、`place`，随后又写 `effect_yes`/`effect_no`/`chain A`（被召唤卡的登场触发窗口）——且契约/引擎证明该特召可被宏表达。authoring 源码/工作 flow 一律硬拒；canonical 库 JSON 与 `library:` 资产不拒；多目标/同时触发其他卡/对手选择等宏不可表达的通用写法也不拒。
 - **修法**：按 `suggestion` 把被召唤卡的登场触发步骤收进宏，特召源自己的步骤（送墓/检索/选卡）留在宏外：
 ```flow
 activate 闪刀姬-零衣
 effect {
-  spsummon_effect 76072561 {
+  spsummon 76072561 {
     place zone=monster column=5
     chain 76072561 { effect { select_card [闪刀起动-交闪] } }
   }
 }
 ```
-（不发动可选登场诱发写 `spsummon_effect 76072561 { }` / `{ pass }`。）
-- **未验证**：`spsummon_effect_unverified` 表示当前 compile/dryrun 没有当前快照/真实引擎（只有静态预览，warning `spsummon_effect_static_preview`）。先用有当前对局快照的 `flow_tool compile`/`dryrun`（或 `flow_file` 提交时控制器会重新编译展开）；拿不到快照就改用显式 `select_card`/`place`/`effect_*`/`chain` 写法。`spsummon_effect_ambiguous` 表示多个展开候选都被引擎接受但作答不同 → 显式写 `effect_yes`/`effect_no` 或删掉冲突的 `auto` 映射。
-- **块内归属错误**：`spsummon_effect_scope_violation` 表示块内写了别的卡/外层特召源的步骤（块顶只允许 place/pass/effect_*/chain <被召唤卡>；结算步骤进 chain 的 effect{}）；`spsummon_effect_target_not_offered` 表示当前 select_card prompt 上没有这张卡的合法 offer（确认卡在额外/手牌/卡组/墓地且可被该效果特殊召唤；若它是特召源自己的其他选卡，写在宏之前）。
+（不发动可选登场诱发写 `spsummon 76072561 { }` / `{ pass }`。）
+- **未验证**：`spsummon_unverified` 表示当前 compile/dryrun 没有当前快照/真实引擎（只有静态预览，warning `spsummon_static_preview`）。先用有当前对局快照的 `flow_tool compile`/`dryrun`（或 `flow_file` 提交时控制器会重新编译展开）；拿不到快照就改用显式 `select_card`/`place`/`effect_*`/`chain` 写法。`spsummon_ambiguous` 表示多个展开候选都被引擎接受但作答不同 → 显式写 `effect_yes`/`effect_no` 或删掉冲突的 `auto` 映射。
+- **块内归属错误**：`spsummon_scope_violation` 表示块内写了别的卡/外层特召源的步骤（块顶只允许 place/pass/effect_*/chain <被召唤卡>；结算步骤进 chain 的 effect{}）；`spsummon_target_not_offered` 表示当前 select_card prompt 上没有这张卡的合法 offer（确认卡在额外/手牌/卡组/墓地且可被该效果特殊召唤；若它是特召源自己的其他选卡，写在宏之前）。
 ## 案例 0.1（r13，2027-01-01）连刀契约曾平铺 4 个 select_card 且缺 select_place → 反复 prompt_mismatch / 猜 place
 
 **观战现场（r13 `s1-1382fc9-20270101-r13`，sky-12 `s-20270101-182624-9163`）**：
@@ -73,10 +73,6 @@ end
 <!-- dsl-example: {} -->
 ```flow
 # ygo-flow-text/3.0
-auto {
-  select_card names=灰流丽
-  select_chain names=闪刀起动-连刀
-}
 activate 闪刀起动-交闪
 effect {
   select_card 闪刀起动-连刀 count=1
@@ -199,14 +195,16 @@ set_spell 98338152                       # 闪刀机-黑寡妇抓锚
 end
 ```
 
-## 案例 3（r10，重复 6 次）`auto { select_position face_up_attack }` → `text_syntax`
-**原始输出**（r10 sky-20，`final1.flow` 第 7 行）：
+## 案例 3（2027-01-01 裁定）`auto { ... }` → `text_auto_removed`
+**报错**（任意位置、任意条目）：
 ```text
-第 7 行第 33 列 [text_syntax]: 第 7 行第 33 列：auto 条目应为 key=value 或 key: value ｜ 片段:   select_position face_up_attack
+第 1 行第 1 列 [text_auto_removed]: auto 块已移除（2027-01-01）：机械默认由执行层无条件处理
+（select_card count=min / select_option index=0 / select_position face_up_attack /
+select_place 首个合法 / select_effect_yn|select_yesno 默认 yes）
 ```
-**根因**：`auto` 块里每个条目都必须 `key=value`（或 `key: JSON`），不能把步骤的位置参数写法搬进去。同理 `select_effect_yn no` / `select_yesno yes` 也会报这个错，要写 `no=true` / `yes=true`。
+**根因**：`auto {}` 已从 DSL 移除；机械默认无条件由执行层处理，不需要也不能再声明。删掉整个 `auto` 块，不要改写成 key=value 或挪位置。
 
-<!-- dsl-example: {"expect_error": "text_syntax"} -->
+<!-- dsl-example: {"expect_error": "text_auto_removed"} -->
 ```flow-bad
 auto {
   select_position face_up_attack
@@ -219,14 +217,7 @@ end
 
 <!-- dsl-example: {} -->
 ```flow
-auto {
-  select_card count=min
-  select_option index=0
-  select_effect_yn yes=true
-  select_yesno yes=true
-  select_position position=face_up_attack
-}
-
+# ygo-flow-text/3.0
 summon 26077387
 end
 ```
@@ -236,7 +227,7 @@ end
 ```text
 第 15 行第 1 列 (steps[2].op) [unknown_op]: steps[2]: unknown op 'select_effect_yn' ｜ 原因: 未知的 op；只能用 skill 原语表中的 op ｜ 片段: select_effect_yn yes=true
 ```
-**根因**：步骤 op 是 `effect_yes` / `effect_no`；`select_effect_yn` / `select_yesno` 只是 `auto {}` 的键（prompt 名）。同理 `select_option index=0` 当步骤应写 `option 0`。
+**根因**：步骤 op 是 `effect_yes` / `effect_no`；`select_effect_yn` / `select_yesno` 是引擎 prompt 名，不是可写 op（`auto {}` 已移除，机械 yn 默认 yes 由执行层处理）。需要显式拒绝时在 effect 内写 `effect_no`；同理 `select_option index=0` 当步骤应写 `option 0`。
 
 <!-- dsl-example: {"expect_error": "unknown_op"} -->
 ```flow-bad
@@ -258,7 +249,7 @@ end
 summon 26077387                          # 闪刀姬-零衣
 activate 26077387
 effect {
-  spsummon_effect 63288573 {              # 零衣效果特殊召唤 闪刀姬-燎里
+  spsummon 63288573 {              # 零衣效果特殊召唤 闪刀姬-燎里
     place zone=monster column=5
     chain 63288573 { effect { select_card card_id=34433770 count=1 zone=grave } }   # 燎里登场检索
   }
@@ -266,7 +257,7 @@ effect {
 activate 9726840                         # 闪刀起动-连刀
 effect {
   select_card card_id=63288573 count=1 zone=monster index=0 # 连刀：自己场上1张卡送墓（宏外）
-  spsummon_effect 8491308 {               # 连刀效果特殊召唤 闪刀姬-飒天
+  spsummon 8491308 {               # 连刀效果特殊召唤 闪刀姬-飒天
     place zone=monster column=5
   }
 }
@@ -347,11 +338,6 @@ end
 <!-- dsl-example: {} -->
 ```flow
 # 修正：删掉多出的 select_card（燎里的触发选择由 auto.select_card 兜住或按契约另写）
-auto {
-  select_card count=min
-  select_effect_yn yes=true
-  select_yesno yes=true
-}
 summon 26077387
 activate 26077387
 effect { select_card card_id=63288573 count=1 zone=extra index=0 }
@@ -371,11 +357,6 @@ flow_interrupt reason=step_no_legal_mapping: no legal offer maps to this step  s
 <!-- dsl-example: {} -->
 ```flow
 # 修正方向：选当前真正在区域里的卡（连刀：自己场上一张卡送墓 → 额外卡组特召）
-auto {
-  select_card count=min
-  select_effect_yn yes=true
-  select_yesno yes=true
-}
 activate 9726840                         # 闪刀起动-连刀
 effect {
   select_card card_id=34433770 count=1 zone=field   # 自己场上的 双纽闪门（按实际场面）
@@ -420,12 +401,6 @@ flow_compile error: step_no_legal_mapping: no legal offer maps to this step: exp
 <!-- dsl-example: {} -->
 ```flow
 # 修正方向：不虚构 End 阶段的 雫空 chain；触发效果按实际结算时点写（此处让 auto 覆盖常见结算）
-auto {
-  select_card count=min
-  select_option index=0
-  select_effect_yn yes=true
-  select_yesno yes=true
-}
 activate 9726840
 effect {
   select_card card_id=34433770 count=1 zone=field
@@ -509,10 +484,10 @@ effect {
 }
 ```
 
-### `auto { ... }` 写在步骤之后 → `text_auto_block_not_leading`（r12 sky-03）
-`auto` 是文件前导的机械默认声明，不是步骤；写在任何执行语句之后（或嵌套块内）会报带行号的 `text_auto_block_not_leading`（旧解析器曾误报 `text_bad_json_value`）。把 `auto { ... }` 移到文件最前面即可。
+### `auto { ... }` 一律报 `text_auto_removed`（位置无关）
+`auto` 块已移除（2027-01-01）；无论在文件前导还是步骤之后都报 `text_auto_removed`（旧的 `text_auto_block_not_leading`/`text_syntax` 不再出现）。删掉整个块，由执行层无条件机械默认。
 
-<!-- dsl-example: {"expect_error": "text_auto_block_not_leading"} -->
+<!-- dsl-example: {"expect_error": "text_auto_removed"} -->
 ```flow-bad
 activate 63166095
 auto { select_card count=min }
@@ -520,7 +495,6 @@ auto { select_card count=min }
 
 <!-- dsl-example: {} -->
 ```flow
-auto { select_card count=min }
 activate 63166095
 effect { select_card [9726840] count=1 zone=deck }
 end

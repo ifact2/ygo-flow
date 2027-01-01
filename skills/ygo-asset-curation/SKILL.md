@@ -24,7 +24,7 @@ ygo-flow DSL 用**游戏规则语义**表述计划（发动什么效果、选什
 ## 五条整理原则
 1. **功能唯一**：一个 flow 只承担一个明确功能（一条主轴、或一个单卡/单响应模板）。同 `@intent/@cards/@requires/@when` 且步骤主干相同的重复资产 → 保留最通用且已验证的一份，其余 `replace`（合并）或 `deprecate`（`replaced_by` 指向保留者）。
 2. **决策分明**：同一局面下的不同决策（结束回合 vs 继续展开、保留资源 vs 抢血、响应手坑 vs 不响应）必须是**不同资产**，并在 `@intent/@requires/@when` 写清分界；不让一份 flow 靠上下文猜两种策略。经验脚本一个 id 一条可执行判断；冲突规则改 `when/trigger` 而不是复制脚本。
-3. **先验证正确再持久化**：flow 必须 `compile` + 真实引擎 `dryrun` 通过（`simulation.level=core`，无未结算行动/无错误；含 `spsummon_effect` 宏必须 `macro_verified=true`）；经验脚本必须过加载/执行/META 相关测试。未验证的只留在 work/候选，不 promote/replace 进库。
+3. **先验证正确再持久化**：flow 必须 `compile` + 真实引擎 `dryrun` 通过（`simulation.level=core`，无未结算行动/无错误；含 `spsummon` 宏必须 `macro_verified=true`）；经验脚本必须过加载/执行/META 相关测试。未验证的只留在 work/候选，不 promote/replace 进库。
 4. **元数据可检索**：新 promote/replace 的 flow 必须有合法头注释 `@intent/@cards/@kind/@requires`（可选 `@axis/@when`）；经验脚本必须有合法 `META`（id/axis/kind/mode/autopilot/prompts/when/trigger/claim/source/handling）。untagged 存量可以后补，但“补 meta”本身是整理动作。
 5. **变更留痕**：deprecate 不删文件/不抹证据；写清 `reason`，能指向保留者就写 `replaced_by`。`restore` 只恢复确实需要的资产；所有动作走 review 的 `flow_candidates`/`asset_actions`/`experience_candidates`，自动写入资产生命周期记录。
 

@@ -33,9 +33,6 @@ class FlowTextSyncTests(unittest.TestCase):
 
     def test_single_card_sugar_parses_to_lists_and_roundtrips(self):
         text = (
-            "auto {\n"
-            "  select_chain names=900001\n"
-            "}\n"
             'activate "Fixture Courier"\n'
             "effect {\n"
             "  select_card 900002\n"
@@ -46,7 +43,8 @@ class FlowTextSyncTests(unittest.TestCase):
             "}\n"
         )
         doc = flow_text.parse_flow_text(text)
-        self.assertEqual(doc["auto"]["select_chain"], {"names": [fx.SCOUT]})
+        # 2027-01-01: auto {} removed (mechanical defaults are unconditional).
+        self.assertNotIn("auto", doc)
         follow = doc["steps"][0]["follow"]
         self.assertEqual(follow[0]["names"], [fx.COURIER])
         self.assertEqual(follow[1]["names"], [fx.SCOUT])
@@ -56,7 +54,6 @@ class FlowTextSyncTests(unittest.TestCase):
         self.assertIn("select_card [900002]", out)
         self.assertIn("select_card [900001]", out)
         self.assertIn('you_hand_names_any ["Fixture Scout"]', out)
-        self.assertIn("select_chain names=[900001]", out)
         self.assertEqual(flow_text.parse_flow_text(out), doc)
         self.assertEqual(flow_text.flow_to_text(flow_text.parse_flow_text(out)), out)
 
@@ -84,7 +81,8 @@ class FlowTextSyncTests(unittest.TestCase):
             ex = self._err(text)
             self.assertEqual(ex.code, "text_scope_violation", text)
         e_auto = self._err("end\nauto { select_card names=900002 }\n")
-        self.assertEqual(e_auto.code, "text_auto_block_not_leading")
+        # 2027-01-01: auto {} removed regardless of position.
+        self.assertEqual(e_auto.code, "text_auto_removed")
         self.assertEqual(e_auto.line, 2)
         e_chain = self._err('activate "Fixture Courier"\n'
                             'chain "Fixture Chimera" {\n  option 0\n}\n')
@@ -139,9 +137,11 @@ class FlowTextSyncTests(unittest.TestCase):
             r["detail"],
             "next step is select_card (answers select_card/select_unselect_card"
             " prompts), current prompt is select_idle")
+        # A step that is neither select_card nor an auto-mechanic prompt keeps
+        # the prompt_mismatch path (bare end is now [phase End, end]).
         st2 = flow_engine.new_state({"schema": "ygo-flow/1", "id": "t2",
                                      "deck": "FixtureDeck",
-                                     "steps": [{"op": "end"}]})
+                                     "steps": [{"op": "battle"}]})
         r2 = flow_engine.try_execute(st2, "select_unselect_card", {}, [], {})
         self.assertEqual(r2["reason"], "prompt_mismatch")
         self.assertIn("select_unselect_card 由现有 select_card 步骤合并回答",

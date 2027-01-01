@@ -41,7 +41,7 @@
 
 ## 6. 持久化前必须满足
 - work 文件是 `.flow` 文本（禁止新增 ygo-flow/1 JSON 资产；promote_from_archive 只是 deprecated 历史入口）。
-- `compile` + 真实引擎 `dryrun` 通过，`simulation.level=core`、无 `errors`、无未结算行动；含 `spsummon_effect` 宏时 `macro_verified=true` 且有 `.macro` 缓存证据；不通过不 promote。
+- `compile` + 真实引擎 `dryrun` 通过，`simulation.level=core`、无 `errors`、无未结算行动；含 `spsummon` 宏时 `macro_verified=true` 且有 `.macro` 缓存证据；不通过不 promote。
 - 新 promote/replace 的 flow 头注释合法（`@intent/@cards/@kind/@requires`，card_template/response 的 `@cards` 非空）；缺失/非法会被 `E_FLOW_META_REQUIRED`/`E_FLOW_META_INVALID` 拒绝。
 - 文件 id 必须一致：文本 flow 的 id = 文件名去扩展名；`flow_id` 字段与之一致。
 - goal FAIL 的 practice case：默认不得 promote/replace；若确属目标特化，写 `goal_override`（reason + goal_conditions）并把约束写进 `@requires`；deprecate/delete 不受此限。

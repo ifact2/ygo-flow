@@ -7,10 +7,10 @@
 在 work 沙箱/候选上（对局中可用集成方 flow_tool；离线用本仓库的 Python 环境）：
 1. `flow_tool compile {path}`（或 CLI 等价路径）→ `ok=true`、`errors=[]`；静态检查不替代真实引擎。
 2. 真实引擎 `flow_tool dryrun`/compile 自动 dryrun：`simulation.level=core`、`card_effects_verified=true`、`engine_ok=true`、`all_steps_executed=true`；无 `resolution_incomplete`/`prompt_mismatch`/`step_no_legal_mapping`/`assert_failed`。
-3. 含 `spsummon_effect` 宏：`macro_verified=true`、`macro_expansion.verified=true`、`chosen` 指向合理变体、无 `ambiguous/unresolved`；`.macro` 旁文件存在且 source sha 匹配。
+3. 含 `spsummon` 宏：`macro_verified=true`、`macro_expansion.verified=true`、`chosen` 指向合理变体、无 `ambiguous/unresolved`；`.macro` 旁文件存在且 source sha 匹配。
 4. 逐行动：每个 activate/summon/spsummon 都推进到结算完成（回 select_idle/select_battle/duel_end），或合法未知截断（pending_resolution/continuation_required=true，且无 incomplete 行动）。
 5. phase/opp phase 锚：dryrun trace 的 phase_anchor 与当前 obs.phase/turn_player 一致；不命中会中断。
-6. 通过标准：`compile_flow_file` 的 `ok=true` 且真实 dryrun 结果 ok；只有静态 preview（`spsummon_effect_static_preview`/`needs_engine`/`simulation.level=static`）不能算验证通过。
+6. 通过标准：`compile_flow_file` 的 `ok=true` 且真实 dryrun 结果 ok；只有静态 preview（`spsummon_static_preview`/`needs_engine`/`simulation.level=static`）不能算验证通过。
 
 ## 2. flow meta 校验
 - 单条/少量：新 flow 必须头注释合法；review/promote 会重跑 `flow.validate_flow_meta(..., strict=True)`。

@@ -924,7 +924,7 @@ def dryrun_flow(settings, snap, flow, hypotheses=None, disruptions=None, timeout
     # 2026-12-31: unknown-information optimism is the agent dryrun default.
     # It is labelled in the result (optimistic_unknown/assumptions), never
     # presented as a deterministic proof.
-    # 2027-01-01 spsummon_effect macro: engine-guided expansion runs each
+    # 2027-01-01 spsummon macro: engine-guided expansion runs each
     # candidate in CONSERVATIVE mode (optimistic_unknown=False) so a macro can
     # never be accepted on an optimistic assumption.  None keeps the setting.
     _opt_mode = (bool(getattr(settings, "core_dryrun_optimistic_unknown", True))
@@ -1055,7 +1055,7 @@ def check_flow(settings, se, flow, hypotheses=None, disruptions=None, flow_text=
         return out
     out["attempted"] = True
     if isinstance(snap, dict) and snap.get("snapshot_b64"):
-        # 2027-01-01 spsummon_effect macro: reuse ONE caller-supplied snapshot
+        # 2027-01-01 spsummon macro: reuse ONE caller-supplied snapshot
         # for every candidate attempt (no refetch, no state drift).
         out["snapshot_reused"] = True
     else:

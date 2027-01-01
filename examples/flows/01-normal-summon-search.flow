@@ -8,12 +8,6 @@
 # 教学示例：卡名来自 OCG 完整卡库（cards.cdb），本仓库不附带卡数据。
 # 效果步骤只写结构骨架；真实命中率/合法性以你自己的 cards.cdb 与真实引擎 dryrun 为准。
 
-auto {
-  select_card count=min
-  select_option index=0
-  select_position position=face_up_attack
-}
-
 summon "神艺学徒 菲茵美特"
 effect {
   select_card "神艺学都 神艺学园" count=1

@@ -51,12 +51,6 @@ flow-required 终稿的 `choice` 可省略（由 flow 入口推导）；写了�
 <!-- dsl-example: {} -->
 ```flow
 # ygo-flow-text/3.0  # 纯计划模板：不写 resume；卡引用用 card_id（从 observation 的 id 取）
-auto {
-  select_card count=min
-  select_option index=0
-  select_effect_yn yes=true
-  select_yesno yes=true
-}
 activate 63166095                        # 闪刀起动-交闪
 effect { select_card card_id=9726840 count=1 zone=deck }   # 检索 闪刀起动-连刀
 summon 26077387                          # 闪刀姬-零衣
@@ -76,12 +70,6 @@ end
 <!-- dsl-example: {} -->
 ```flow
 # ygo-flow-text/3.0  # t1 的副本：只删了缺卡的两步，其余主干不改
-auto {
-  select_card count=min
-  select_option index=0
-  select_effect_yn yes=true
-  select_yesno yes=true
-}
 activate 63166095
 effect { select_card card_id=9726840 count=1 zone=deck }
 summon 26077387

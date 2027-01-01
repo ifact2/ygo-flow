@@ -5,14 +5,10 @@
 # @requires: 手牌有未眠之城；卡组有群星；当前为 Main1 自由时点
 # @when: {"phase_in": ["Main1"]}
 #
-# 教学示例：end = 结束回合。flow 执行 end 后，本回合 End 阶段由我方发起的
-# select_chain 窗口由执行层机械 pass（强制窗口取首个 forced）；对方触发的响应不受影响。
-# 想在 End 阶段行动，可在 end 之后写 chain 卡名 { effect { ... } } 或 chain_pass / phase End。
-
-auto {
-  select_card count=min
-  select_option index=0
-}
+# 教学示例：end = 回合真正结束（到对方回合）。裸 end 是语法糖：编译器补 phase End + end。
+# phase End = 进入结束阶段；End 阶段由我方发起的 select_chain 窗口由执行层机械 pass
+# （强制窗口取首个 forced）；对方触发的响应不受影响。
+# 想在 End 阶段行动：写 phase End，然后平级写 chain/chain_pass，最后 end。
 
 activate "未眠之城的『盈彩月夜』"
 effect {
