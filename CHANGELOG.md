@@ -2,6 +2,26 @@
 
 本仓库的变更记录。仓库处于**高频开发状态**：main 直推、无版本化发布、无稳定性保证；API/DSL 可能随时变化。
 
+## 2027-01-01 — 同步结算作用域、单卡糖、auto 前导、`return unknown` 位置与 `prompt_mismatch` 新文案（L1）
+
+### 代码同步（来自 YgoPlayer 主仓，累积本批四单）
+
+- `ygo_flow/flow_text.py`：新增 `text_scope_violation`（结算提示步骤与 `return unknown` 的作用域校验）；`return unknown` 只能写在产生未知的 `effect {}` / `cost {}` 内最后一行，解析记录 `returns[0].container`，`flow_to_text` 按容器写回内层；单卡糖展开（`select_card 卡名`/`select_card 76072561`/`names=`、`auto` 的 `names=`、条件名字数组；多卡或候选优先级仍需 `[...]`）；`auto {}` 只能写在文件前导，否则报 `text_auto_block_not_leading`；位置参数/条件/名字数组错误文案改进。
+- `ygo_flow/flow.py`：`LLM_FLOW_HINT` / `FLOW_TOOL_HINT` 更新（单卡糖、结算作用域、续写骨架、`select_unselect_card` 合并回答、写工具示例）；`prompt_mismatch` 新文案先列规范步骤 op 再注明它回答的引擎 prompt，并在当前 prompt 为 `select_unselect_card` 时给出可行动提示（在 `effect{}` 内补 `select_card [目标卡...] count=N`）。
+- `ygo_flow/flow_compile.py`：`resume_skeleton_errors` 支持 `active_interrupt`（仍在结算中的中断重规划）；`compile_flow_text(..., allow_short=True)` 对没有文内 `resume`/动态 entry 的 JSON 裸顶层提示步骤报 `text_scope_violation`。
+- `skills/ygo-flow-dsl/` 主册 + 六册 references 同步并泛化私有路径（`skills/`、`ygo_flow/`、公开 docs）；`skills/manifest.json` 不变。
+- 未公开：L3 控制器、经验脚本、P6 复盘与卡牌契约数据/校准；`skills/ygo-flow-authoring.md` 的公开版仍是带“语法权威指针”的历史快照，本次未改（私有主仓该文件由本批之外的 order 重写）。
+
+### 测试
+
+- 公开套件 `python -m unittest discover -s tests` → **55 tests OK**（原 48：适配 1 个旧诊断用例到 `effect{}` 作用域，并新增 `tests/test_flow_text_sync_20270101.py` 的 7 个用例：单卡糖、作用域、`auto` 位置、`returns[0].container` 序列化、JSON `allow_short` 拒绝、`prompt_mismatch` 文案/可行动提示、`active_interrupt` 骨架）。
+
+### 文档
+
+- README 定义类章节升级：结算提示步骤只能在 `effect{}`/`cost{}` 内、`return unknown` 位置、续写 `effect { resume ... }` 保骨架、单卡糖、`select_unselect_card` 由 `select_card` 合并回答（chain 前完成的 plan 自动消费）、新错误码。
+- `docs/flow-text-3.0.md`：新增 §1.1 结算作用域与 `auto` 位置、§6.1 单卡糖；更新 `return unknown`/`returns[0].container`、续写骨架、`select_card` 合并回答、错误码表（删除 `gift_guard_blocked`，增加 `text_scope_violation`、`text_auto_block_not_leading`、`text_bad_positional` 等）与代码对应节。
+- `docs/design-20270101.md`：`gift_block` 已移除且策略 guard 不属编译器的说明；新增 §3.5 结算作用域语法；更新代码现状节。
+- README 顶部声明块（六要点、中英双语）逐字保留。
 ## 2027-01-01 — 卡牌契约提取器工具开源（数据不公开）
 
 - 新增 `tools/card_contract_extractor/build_card_contracts.py`（MIT 工具代码）：从使用者自备的 YGOPro 数据目录（`cards.cdb` + `script/c<id>.lua`）静态抽取 `ygo-card-contract/1` 行为契约；仅标准库、不执行 Lua、不需要决斗引擎。BYO-scripts：仓库不带脚本、卡库、卡文或生成数据。
