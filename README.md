@@ -4,7 +4,7 @@
 > This repository is under active development. Changes are pushed directly to `main`; breaking changes may land at any time. There are no stability guarantees and no versioned releases yet. The Python API and the `ygo-flow-text/3.0` DSL syntax may change without notice — do not depend on it in production. Versioning will be introduced once the design stabilises.
 > **本仓库处于高频开发阶段**：所有修改直接推到 `main`，可能随时出现破坏性变更；**没有稳定性保证，也还没有版本化发布**，API / DSL 语法可能随时变化，不建议用于生产依赖；稳定后再引入版本管理。
 
-> **代码状态（2027-01-01 同步）**：`ygo_flow/` 已同步 YgoPlayer 主仓的 3.0 文本 DSL、canonical 校验/执行器、编译器（`flow_compile`）、行号定位、静态检查、flow work/library/review 工具与 dryrun HTTP 客户端；`tools/card_contract_extractor/` 提供卡牌契约静态提取器（BYO-scripts，只含工具代码，不含卡牌数据或生成契约）。私有 L3 控制器（manager / pilot / 默认决策链 / 经验脚本 / P6 复盘）、卡牌契约数据与校准不在本仓库。
+> **代码状态（2027-01-01 同步）**：`ygo_flow/` 已同步 YgoPlayer 主仓最新的 3.0 文本 DSL（含 2027-01-01 的结算提示步骤作用域强制、单卡糖、`auto {}` 前导约束、`return unknown` 位置与序列化、`prompt_mismatch` 新文案）、canonical 校验/执行器、编译器（`flow_compile`）、行号定位、静态检查、flow work/library/review 工具与 dryrun HTTP 客户端；`tools/card_contract_extractor/` 提供卡牌契约静态提取器（BYO-scripts，只含工具代码，不含卡牌数据或生成契约）。私有 L3 控制器（manager / pilot / 默认决策链 / 经验脚本 / P6 复盘）、卡牌契约数据与校准不在本仓库。
 > 文档描述的设计仍比本仓库代码更宽（真实引擎推演在独立的 `ygo-flow-dryrun` 仓库；卡牌契约库的运行时集成与校准为私有）。
 
 > **非官方项目。** 与 Konami 无关联，未获其认可或赞助。“Yu-Gi-Oh!”是 Konami Digital Entertainment 的商标。本仓库不包含任何卡牌数据库、Lua 脚本、卡文、卡图、禁限表或其他游戏素材；示例 flow 中的卡名只是提名性引用，卡数据由使用者自备。
@@ -42,14 +42,17 @@ flow 文件是一段**裸语句序列**，直接写 `activate` / `summon` / `cha
 - **动作组**：`activate` / `summon` / `spsummon` / `set_monster` / `set_spell` / `reposition`；`chain 卡名 { cost { ... } effect { ... } }` 表示我方连锁；`opp chain 卡名 { ... }` 表示预期对手动作。
 - **`opp` 双语义 / 对方作用域**：`opp chain`、`opp phase`、`opp <action>` 把对手动作写进计划。dryrun 由真实引擎驱动对手从合法 offers 执行匹配动作；运行期只匹配真实对手动作、只执行我方步骤；不匹配/超时按 `on_mismatch=skip`（默认，跳过整个 scope）或 `on_mismatch=interrupt`（交 LLM replan）。
 - **阶段锚定**：`phase <name> { ... }` 与 `opp phase <name> [on_mismatch=...] { ... }`（Draw/Standby/Main1/Battle/Main2/End）。阶段头是执行锚点，不是安装条件，也不消耗 prompt；锚前有未覆盖的中间 prompt 会 `phase_anchor_not_matched` 中断。
-- **续写 `resume`**：退出点插一个裸 `resume` 关键字（不带花括号）。`resume` 之前是已执行上下文/骨架（不编译、不重放），之后按嵌套块时序展开为可执行续写；最多一个，不能写在 `if/while/branch/scope/opp` 假设块里。
-- **`return unknown`**：唯一合法的提前结束（必须是最后一条可执行语句），编译为 `resolution_cut`/`continuation_required`；只有在行动中已实际引入未知信息（抽卡身份 `drawn_card_identity` / 对方隐藏选择 `opponent_unknown_choice`）时才被真实引擎接受。
+- **结算作用域（2027-01-01 收紧）**：`select_card` / `effect_yes` / `effect_no` / `option` / `position` / `place` / `announce` 等结算提示步骤**只能写在触发它的动作的 `effect {}` / `cost {}` 内**（或这些块内的 `if`/`while`/`branch`），不能裸写在文件顶层或 `phase` 块直接层，否则报 `text_scope_violation`。`chain` 块内不支持语句仍报 `chain_unsupported_stmt`（提示步骤请包进 `effect { ... }`）；`auto {}` 只能写在文件前导（第一条执行语句之前），写在步骤之后/嵌套块内报 `text_auto_block_not_leading`。
+- **续写 `resume`**：退出点插一个裸 `resume` 关键字（不带花括号）。`resume` 之前是已执行上下文/骨架（不编译、不重放），之后按嵌套块时序展开为可执行续写；最多一个，不能写在 `if/while/branch/scope/opp` 假设块里。动作仍在结算中的续写必须保留外层骨架：`activate 卡名` 换行 `effect { resume` 换行 `select_card ... }`（`chain`/嵌套 `chain`/`phase` 同理）；文件头裸写 `select_card` 等结算步骤现在报 `text_scope_violation`。要么在文件内保骨架 `resume`，要么走动态 entry（`resume:true` + `entry`）。
+- **`return unknown`**：唯一合法的提前结束，**只能写在产生未知的行动的 `effect {}`（或 `cost {}`）内并作为该块最后一条可执行语句**；写在文件顶层、`phase` 块或 `chain` 直接层报 `text_scope_violation`。编译为 `resolution_cut`/`continuation_required`，并把所在容器记录在 `returns[0].container`（`flow_to_text` 据此写回内层最后一行）；只有在行动中已实际引入未知信息（抽卡身份 `drawn_card_identity` / 对方隐藏选择 `opponent_unknown_choice`）时才被真实引擎接受。
 - **注释**：行首/行尾 `# ...` 抽取为顶层 `annotations`（不参与执行）；`# @note: ...` 仍附回该步骤的 legacy `note`。
 - **控制流与环境**：`if` / `else` / `while` / `branch` / 步骤级 `when`；只读环境共 33 个键（文本层合并成 26 个变量写法，数值用比较符），只支持 `and`，不支持 `or`、算术或用户变量。运行期未知按 false（安全侧）；步骤 `when` 不成立是**中断**，不是跳过。
 - **`assert` 检查点**：在上一动作结算、回到自由决策点后，用真实 dryrun/运行期状态证伪模型预期（数值、卡区、`all/any/not` 组合）；失败 `assert_failed` → 带行号打回或运行期 replan。
 - **参数省略族**：**省略 = 按引擎唯一合法值 / 经验默认 / 机械默认；写了 = 显式断言（写错带 1-based 行号报错）**。`select_card` 的 `count` 在引擎固定数量时可省略，多选写 `count=min|max|N`；`select_option` 唯一选项或 `select_effect_yn/select_yesno` 只有 yes 时自动结算（`forced_unique`）；卡名不能省略。省略不绕过逐行动结算完整性。
+- **单卡糖（2027-01-01）**：凡卡片数组处，单张卡可省列表：`select_card 灰流丽` / `select_card 76072561` 等价于 `select_card [灰流丽]` / `[76072561]`；`names=卡名`、`auto` 的 `names=`、条件里的卡名数组（如 `you_hand_names_any 灰流丽`）同理。多卡或候选优先级仍必须写 `[...]`；带 `=`/空格/括号/`#` 的卡名仍需双引号。解析层展开为单元素数组，canonical 与序列化一律规范列表。
+- **`select_unselect_card`**：不新增 op，由现有 `select_card [目标卡...] count=N` 合并回答——运行时按目标卡自动逐个 toggle（先取消多余已选、再选缺项），满足 min/max 后 `finish`；`count=0` 表示空选择（cancel 或 finish）；候选不足/条件不满足报 `step_no_legal_mapping`。`prompt_mismatch` 会先列规范步骤 op 再注明它回答的引擎 prompt（如 `select_card` 同时回答 `select_card`/`select_unselect_card`），不再把内部 prompt 别名当成可写的下一步。
 - **choice 可省（flow-required 终稿）**：省略 `choice` 时从 flow 的可执行入口推导当前回答（普通首步 / phase 锚定内首步 / resume 后首条可执行步骤）；写了 `choice` 就必须与推导入口一致，否则 `choice_flow_mismatch` / `flow_entry_unmapped`（带行号）打回。非 flow 应急单步路径 `choice` 仍必填。
-- **行号错误**：语法/校验/引擎错误均带 1-based `line`/`column`/`snippet`/`reason`/`code`/`path`。例如 chain 块内写了不支持语句报 `chain_unsupported_stmt`（提示步骤须包进 `effect { ... }`），只有真正缺 `}` 才报 `text_unbalanced`；不自动补 `}`。
+- **行号错误**：语法/校验/引擎错误均带 1-based `line`/`column`/`snippet`/`reason`/`code`/`path`。例如 chain 块内写了不支持语句报 `chain_unsupported_stmt`（提示步骤须包进 `effect { ... }`），只有真正缺 `}` 才报 `text_unbalanced`；不自动补 `}`。结算提示步骤或 `return unknown` 不在结算作用域内报 `text_scope_violation`；`auto {}` 不在前导报 `text_auto_block_not_leading`；多卡裸写报 `text_bad_positional`（提示 `[..]`），坏条件名数组报 `text_bad_condition`。错误码速查见 [docs/flow-text-3.0.md](docs/flow-text-3.0.md)。
 - **canonical 仍是 `ygo-flow/1` JSON**：文本只是书写/展示层；引擎消费编译产物，旧 JSON 输入仍可读取。字段语义与错误码见 [docs/flow-text-3.0.md](docs/flow-text-3.0.md)。
 
 ### 2. 默认决策链：flow 显式 > 经验脚本 > 机械默认
