@@ -8,7 +8,7 @@
 - 可选前导：`auto { ... }` 机械应答声明；`response: {JSON}` / `phase_policy: {JSON}`（旧机械策略，初学不写）。其余为裸语句序列直到 EOF。
 - 解析后自动补齐 canonical `ygo-flow/1`：`schema`、`id`（编译 `.flow` 时取文件 stem，否则内容哈希）、`deck`（取当前 session deck）；**没有** `when`/`require`（= 无条件），运行/安装条件由经验脚本负责。
 - 注释：行首/行尾 `# ...` 是注释，不执行；`# @note: ...` 附回步骤 note（展示用）。
-- 3.0 **已移除**（写了带行号报错）：顶层 `schema/id/deck/description/when/require`、`steps { }` 包裹、`repeat`、`note=`、`resume { }`、2.0 文本。循环用 `while <cond> max_iters=N`；旧 JSON 步骤确实需要时用 `raw {...}` 逃生口。
+- 3.0 **已移除**（写了带行号报错）：顶层 `schema/id/deck/description/when/require`、`steps { }` 包裹、`repeat`、`note=`、2.0 文本。循环用 `while <cond> max_iters=N`；旧 JSON 步骤确实需要时用 `raw {...}` 逃生口。**手写 `resume`（裸关键字或 `resume { }`，顶层/phase/chain/effect 内）也已停用：报 `text_resume_dynamic_only`；flow 文件=纯计划模板，续写只在提交 JSON 用 `resume:true`+`entry` 动态指定起点（JSON 的 `resume` 元数据报 `resume_dynamic_only`）。**
 
 ## 2. 词法（最常见错误来源）
 - **裸词**不能含空白或 `# " [ ] { } ( ) = , ; :`。含其中任一字符的字符串/卡名必须用 JSON 双引号字符串：`activate "闪刀姬=零露"`、`select_card "闪刀姬=零露"`、`select_card ["闪刀姬=零露"]`。`true/false/null` 与数字外观的值也要加引号才是字符串。
@@ -49,6 +49,7 @@
 | `pendulum` / `pzone` | 512 | 灵摆区 |
 
 - **坑**：卡引用的 `zone=field` = 场上 12；`place` 的 `zone=field` = 场地魔法区 256；`place zone=extra` = 64，不是额外怪兽区（EMZ 是 `place zone=monster column=5|6` 或 `place 序号`）。
+- **特召落位（select_place，隐式引擎提示）**：怪兽特殊召唤/放置后，引擎可能在结算中额外问 `select_place`（不是 Lua 的 Select 调用；卡牌契约里标 `implicit=true`）。**特召到额外怪兽区域（EMZ）时几乎必然需要落位**：EMZ 有 2 格，从额外卡组特召的连刀/零衣等在选完额外卡组怪兽后要写 `place`；主怪兽区普通特召有多个空格时也会问。**只有存在多个合法落位时才问**（单一合法位不问）。写法：`place zone=monster column=5|6` 或 `place 0`（0 基 offer）；`zone=extra` 是额外卡组，不能用于落位。不写 `place` 时默认决策链（经验默认 > mechanic 首个合法位）会回答，dryrun 可能通过但带 `mechanic_auto_default` warning，真实对局选位也可能与 dryrun 不同——能写就写。`flow.auto` **没有** `select_place` 键。
 - `index=N`（别名 `offer=N`，0 基，互斥）：在**该步选择器 + 区域 + 文本过滤之后**的候选 offer 顺序里取第 N 个（`attack` 先按 prefer 排序）。`select_card` 用 `index` 时只选 1 张（`count=1` 或 `min=1`）；在 select_unselect_card prompt 上，`index` 是当前 toggle offers（u:/us: 卡）里过滤后的 0 基序号。
 - 未写 zone/index 且命中候选数超过消耗数量：compile/dryrun 出 warning `card_ref_ambiguous`（带行号，不失败），运行期按 offer 顺序取；**同名多张请写 `card_id`/`zone`/`index`**。
 
@@ -117,6 +118,7 @@ activate 9726840                         # 闪刀起动-连刀
 effect {
   select_card card_id=34433770 count=1 zone=field   # 闪刀亚式-双纽闪门
   select_card card_id=76072561 count=1 zone=extra   # 闪刀姬=零露（真名含 =，所以 id 最省事）
+  place zone=monster column=5                       # EMZ 落位（或 place 0）；不写由默认链选首个合法位
 }
 end
 ```
@@ -129,6 +131,7 @@ activate 9726840                         # 闪刀起动-连刀
 effect {
   select_card ["闪刀亚式-双纽闪门"] count=1 zone=field
   select_card ["闪刀姬=零露"] count=1 zone=extra
+  place zone=monster column=5
 }
 end
 ```
@@ -140,8 +143,8 @@ end
 activate 9726840
 effect {
   select_card [34433770] count=1 zone=field      # 闪刀亚式-双纽闪门
-  select_card [76072561] count=1 zone=extra      # 闪刀姬=零露（整数元素=card_id）
-  select_card [76072561, "闪刀姬=零露"] count=1 zone=extra   # 混写；同名两张时按优先顺序
+  select_card [76072561, "闪刀姬=零露"] count=1 zone=extra   # 混写；整数元素=card_id
+  place zone=monster column=5
 }
 end
 ```
@@ -204,6 +207,12 @@ end
 | `assert label="..." expect=[...]` | 无 prompt | 断言检查点；详见 control-flow 册。 |
 | `return unknown` | 无 prompt | 只能写在产生未知的行动 `effect {}`（或 `cost {}`）内、作最后一条可执行语句；顶层/phase 直接层/chain 直接层/动作头外报 `text_scope_violation`。只有行动中实际引入未知信息才允许截断。 |
 
+### 5.1 效果特召声明宏 `spsummon_effect`（2027-01-01；编译期展开，引擎零改）
+- 语法：`spsummon_effect <整数卡号|完整卡名> { ... }`（也接受 `card_id=<整数>` / `card="<卡名>"`）。**不写 `place=` 头部参数**（写了 `text_spsummon_effect_place_param_removed`）；落位写块内普通 `place` 步骤。只能写在触发效果特召的 `activate`/`chain` 的 `effect {}` 内（含其 if/while/branch 子块，或 chain effect 内的嵌套），不能写顶层/phase 直接层/cost/opp 假设块/另一个宏的块直接层（`text_spsummon_effect_scope_denied`）。
+- 块体顶层只允许 `place`（≤1）、`pass`、`effect_yes`/`effect_no`、`chain <同一张被召唤卡> { effect { ... } }`；`pass` 与 chain/effect_* 同写报 `text_spsummon_effect_contradiction`；多条 place 报 `text_spsummon_effect_place_duplicate`；块顶直接写 `select_card`/`if`/`return unknown` 报 `text_spsummon_effect_scope_denied`（结算步骤写进 chain 的 effect{}）。
+- 语义：`spsummon_effect A { }` = 不发动 A 的可选登场诱发（编译合成 `effect_no`，显式压过 `auto select_effect_yn yes=true`）；`{ place … chain A { effect { ... } } }` = 发动 A 的登场诱发并写其结算。编译期按当前快照真实引擎 prompt 序列有界展开（≤8 次/4s、同一快照、保守模式）成 `select_card`/`place`/`effect_yes`/`effect_no`/`chain`。无快照只有 `spsummon_effect_static_preview` 静态预览（verified=false，不可提交/安装，提交报 `spsummon_effect_unverified`）。
+- canonical/库只保存展开后的普通 ops；`validate_flow` 看到未展开的 `spsummon_effect` 节点报 `spsummon_effect_unexpanded`（内部保护）。
+- 旧平铺（特召源 effect 里的目标 `select_card` + 被召唤卡 `effect_yes`/`chain A` 等，且有契约/引擎证明宏可表达）在 authoring 源被硬拒 `spsummon_legacy_flat_rejected`（含 `suggestion`；无降级开关）；canonical 库/多目标/其他卡同时触发/对手选择不拒。
 ## 6. `auto { }`（机械应答声明）
 `auto` 是可选的文件前导块，只声明机械提示的默认应答，**不是安装条件**，也不替代逐行动结算检查。每行必须 `key=value`（或 `key: JSON`），不能裸写值。键只能是 prompt 名：
 
@@ -248,7 +257,7 @@ end
 | --- | --- |
 | `text_missing_value` | `key=` 后缺值，或裸词里出现 `=`（`闪刀姬=零露`）。新诊断消息直接提示：字符串/卡名含 = 等特殊字符请加双引号，或改用 `card_id <数字>`（如 `select_card [76072561]`）；或给卡名加双引号。 |
 | `text_bad_positional` | 位置参数个数/类型不对、裸值里带 `=`，或动作头后写了 `{`。新诊断会提示：`activate 卡名 {` 应换行写 `effect { ... }`；`activate 闪刀姬=零露` 要加引号或写整数 card_id。`select_card` 位置参数接受单卡糖（`select_card 灰流丽` / `select_card 76072561`）或列表 `[names]`；多卡裸词（`select_card 灰流丽 增殖的G`）仍报本错误并提示写 `[卡A, 卡B]`，布尔/对象也不是合法类型；`option 0`/`position X`/`place 0` 才吃位置参数。 |
-| `text_syntax` | 语句结构/符号错（如 auto 内裸值、缺 `{`、`resume {`、`return` 不是 `unknown`）。按行号看片段。 |
+| `text_syntax` | 语句结构/符号错（如 auto 内裸值、缺 `{`、`return` 不是 `unknown`）。按行号看片段。 |
 | `text_trailing` | 语句结束后还有多余内容（常见是同一行写了两条语句或卡名拆分）。换行/加引号。 |
 | `text_unbalanced` | 缺 `}`。只有括号真的不配对才是它；chain 内裸提示步骤是 `chain_unsupported_stmt`。 |
 | `text_duplicate_field` | 同一步字段重复（位置参数与 `key=` 撞车、`when` 写两次）。 |
@@ -257,12 +266,19 @@ end
 | `text_removed_op` / `text_removed_field` | `repeat` / `note=` 已移除；用 `while ... max_iters=N` / `#` 注释。 |
 | `text_unsupported_version` | 文本版本注释是 2.0 等旧版；改成 3.0 或删除注释行。 |
 | `chain_unsupported_stmt` | chain 块级写了提示步骤（`option`/`select_card`/`effect_yes`/`position` 等）；包进 `effect {}`；cost 步骤进 `cost {}`。注意 `return unknown` 在 chain 直接层也不合法（应写进 `effect {}`），报 `text_scope_violation` 而不是本码。 |
-| `text_scope_violation` | 结算提示步骤（select_card/effect_yes/effect_no/option/position/place/announce）或 `return unknown` 没有外层结算作用域：文件头裸 `select_card`、顶层/phase/chain 直接层 `return unknown`、顶层 if 里的 `select_card`。修法：包进触发它的动作 `effect {}`/`cost {}`（或块内控制流）；中断续写保留外层动作骨架并在 effect{} 退出点写裸 `resume`（`activate X` 换行 `effect { resume 换行 select_card ... }`），或走动态 entry；`return unknown` 写进产生未知的 effect{} 最后一行。 |
+| `text_scope_violation` | 结算提示步骤（select_card/effect_yes/effect_no/option/position/place/announce）或 `return unknown` 没有外层结算作用域：文件头裸 `select_card`、顶层/phase/chain 直接层 `return unknown`、顶层 if 里的 `select_card`。修法：包进触发它的动作 `effect {}`/`cost {}`（或块内控制流）；结算中断续写用动态 entry（同一模板 flow_file + `resume:true` + `entry` 指向能回答当前 prompt 的步骤；flow 文件不写 resume，手写报 `text_resume_dynamic_only`）；`return unknown` 写进产生未知的 effect{} 最后一行。 |
 | `chain_stmt_out_of_order` | chain 块内子块顺序不对（`cost` → `chain`/`opp chain` → `pass` → `effect`；平级 `place` 可在其间/之后）。 |
 | `opp_unsupported_stmt` / `opp_stmt_out_of_order` | `opp 动作 { }` 块内只允许 `cost {}`、`chain`/`opp chain`、`effect {}`，顺序同上；且 `opp` 只能加在动作头前。 |
-| `resume_invalid_type` / `resume_marker_conflict` | 提交层 resume 参数类型错 / 文内已有裸 resume 又带 `resume:false` 或 `entry`。见 resume 册冲突矩阵。 |
+| `text_resume_dynamic_only` / `resume_dynamic_only` | 手写 resume 渠道已关闭：文本 flow 里写 `resume` / JSON flow 带 `resume` 元数据（compile/install 拒）。flow 文件保持纯计划；续写用提交 JSON `resume:true`+`entry`。见 resume 册 §2/§3.3。 |
+| `resume_invalid_type` / `entry_invalid_type` | 提交层 resume/entry 参数类型错（resume 必须布尔、entry 必须字符串）。见 resume 册冲突矩阵。 |
+| `text_spsummon_missing_card` / `text_spsummon_effect_card_invalid` / `text_spsummon_effect_bad_field` | `spsummon_effect` 缺卡指称 / 写成列表、通配、`name_contains=`、`any=`、`when=` 等 / 其他非法头部字段。宏必须写具体卡（整数卡号或完整卡名；可 `card_id=`/`card=`）；泛用任意选卡退回普通 `select_card`。 |
+| `text_spsummon_effect_place_param_removed` / `text_spsummon_effect_missing_body` | 写了已删除的 `place=` 头部参数 / 卡指称后没有 `{ ... }` 块。落位写块内 `place` 步骤；`{}` 空块是合法的“不发动可选登场诱发”。 |
+| `text_spsummon_effect_scope_denied` / `text_spsummon_effect_contradiction` / `text_spsummon_effect_place_duplicate` | 宏写在允许位置之外（顶层/phase/cost/opp/宏块直接层）或块顶写了非法语句 / `pass` 与 `chain`/`effect_*` 同写 / 两条 place。 |
+| `spsummon_legacy_flat_rejected` | authoring 源里旧平铺写法可被宏表达（契约/引擎证明）；按 `suggestion` 改成 `spsummon_effect <卡> { place … chain <卡> { effect { ... } } }`（不发动空块）。canonical 库/多目标/foreign/对手选择不拒；无快照时静态可证明也拒。 |
+| `spsummon_effect_unverified` / `spsummon_effect_unexpanded` | 宏只有静态预览（无当前快照/引擎不可用）不能提交/安装 / 未展开的宏节点进入 validate/install/runtime（内部保护）。用有当前快照的 compile/dryrun 展开，或改用显式 `select_card/place/effect_*/chain`。 |
 
 **结构/语义校验（`validate_flow` + `flow_check`；同样带行号/路径/片段）**
+**运行期/推演期同样带行号（2027-01-01 用户裁定）**：`flow_tool compile/dryrun` 的 `errors[]` 与运行期 `flow_interrupt`（`prompt_mismatch` / `step_no_legal_mapping` / `resolution_incomplete` / `phase_anchor_not_matched` / `opponent_scope_not_matched` / `step_precondition_false` / `prompt_only_mismatch` / `assert_failed` / `flow_blocked_bailout` 等）同样带 1-based `line`/`column`/`snippet`/`path`，消息形如 `第 N 行第 M 列（path）｜ 片段: …`。源文本位置在 flow 安装时由 `line_map` + 源文本（超长时 `source_path` + sha256 按需读取）保存在 flow state；动态 `resume:true + entry` 先用 `path_map_rev` 映射回模板路径再定位（报模板行号）。JSON 内联提交（无源文本）只能给 canonical `path`/`step` 兜底；要精确行号请用 `.flow` 文本文件。
 | 错误码 | 含义 / 常见修法 |
 | --- | --- |
 | `unknown_op` | op 不在原语表。典型：步骤写成 `select_effect_yn`/`select_yesno`/`select_option`/`select_unselect_card`；改 `effect_yes`/`effect_no`/`option`；select_unselect_card 提示用 `select_card` 回答。 |
@@ -271,10 +287,10 @@ end
 | `field_not_allowed` / `invalid_value` / `required` / `type_error` | 字段不在该 op 白名单、值不在枚举、缺必填、类型不对。按 message 的字段路径改。 |
 | `deck_mismatch` | JSON/旧文档 `deck` 与当前 session deck 不同；文本文件由编译器填 deck，不写声明即可。 |
 | `single_step_flow` | 整份 flow 没有任何已承诺动作 op（activate/summon/spsummon/set_monster/set_spell/reposition/battle/attack/mp2/end_battle/end）。加一个完整动作；未知截断续写例外需真实引擎证明。 |
-| `resolution_incomplete` | 静态缺 follow/auto 覆盖，或真实 dryrun 逐行动停在结算提示且未引入未知。把该行动的结算步骤补进 `effect { ... }`/后续；不要只写 `resolution_fallback`。`select_unselect_card` 停在结算提示且下一步不是 `select_card` 时也报此码（不再说 not modeled）：在「当前动作」的 effect{} 内补 `select_card [目标卡...] count=N`（合并回答，不新增 op）。 |
+| `resolution_incomplete` | 静态缺 follow/auto 覆盖，或真实 dryrun 逐行动停在结算提示且未引入未知。把该行动的结算步骤补进 `effect { ... }`/后续；不要只写 `resolution_fallback`。`select_unselect_card` 停在结算提示且下一步不是 `select_card` 时也报此码（不再说 not modeled）：在「当前动作」的 effect{} 内补 `select_card [目标卡...] count=N`（合并回答，不新增 op）。运行期（步骤用尽但动作未结算）也带该动作的 1-based 行号与片段。 |
 | `text_auto_block_not_leading` | `auto { ... }` 只能写在文件前导（第一条执行语句之前）；写在步骤之后/嵌套块内会报此码（不是嵌入 JSON 错误）。把 auto 块移到最前面。 |
-| `step_no_legal_mapping` | 该步在当前 prompt/offers 下没有合法映射：卡片不在该区域、名字/卡号不对、`zone`/`index` 过滤掉全部、连锁卡不在链窗口、`place` 位置不合法。按真实 offers/observation 改；先 dryrun 看停在哪个 prompt。 |
-| `prompt_mismatch` | 下一步 op 能回答的 prompt 与当前 prompt 不符。消息形如 `next step is select_card (answers select_card/select_unselect_card prompts), current prompt is select_idle`——括号里是该 op 能回答的 **prompt 名**（select_unselect_card 仍由 select_card 步骤回答，不是可写 op 名），不是可写的 op 列表。经典原因：动作已结算完，下一步却还是 `select_card`（把该步移进上一动作的 `effect {}` 或删除；现在顶层裸写会先报 `text_scope_violation`）。 |
+| `step_no_legal_mapping` | 该步在当前 prompt/offers 下没有合法映射：卡片不在该区域、名字/卡号不对、`zone`/`index` 过滤掉全部、连锁卡不在链窗口、`place` 位置不合法。按真实 offers/observation 改；先 dryrun 看停在哪个 prompt。运行期中断同样带 `line`/`column`/`snippet`（按报错行改，不凭 step 序号猜）。 |
+| `prompt_mismatch` | 下一步 op 能回答的 prompt 与当前 prompt 不符。消息形如 `next step is select_card (answers select_card/select_unselect_card prompts), current prompt is select_idle`——括号里是该 op 能回答的 **prompt 名**（select_unselect_card 仍由 select_card 步骤回答，不是可写 op 名），不是可写的 op 列表。经典原因：动作已结算完，下一步却还是 `select_card`（把该步移进上一动作的 `effect {}` 或删除；现在顶层裸写会先报 `text_scope_violation`）。运行期中断同样带 `line`/`column`/`snippet`，先 read 该行再改。 |
 | `flow_after_end` | `end`/`end_battle` 后还有不可能执行到的步骤；删掉或用正确的阶段/行动顺序。 |
 | `phase_prompt_mismatch` / `phase_anchor_not_matched` / `phase_anchor_conditional`(warning) | 攻击前缺 `battle` 等阶段顺序错 / phase 锚未命中当前 prompt 或阶段决策面 / phase 块按条件保守处理。补阶段动作、把 phase 块放对顶层顺序、遵守 phase 语义（见 control 册）。 |
 | `monster_zone_full` / `tribute_unpayable` | 静态资源推演判断格子/祭品不够；调整行动顺序或先解场。 |
@@ -282,11 +298,11 @@ end
 | `assert_failed` | 断言确定不成立（或运行期未知按不成立）；按期望/实际改计划或改前提，别删断言掩盖。 |
 | `unsupported_prompt` | 引擎停在 DSL 不建模的 prompt（如 `select_tribute`/`sort_card`/`select_sum` 等；`select_unselect_card` 已建模）；flow 无法回答，提前避免触发它的效果/连锁。 |
 
-**动态 entry / 续写（详细见 resume 册）**：`entry_required`、`entry_without_resume`、`entry_not_found`、`entry_ambiguous`、`entry_path_invalid`、`entry_not_in_action_scope`、`entry_at_flow_start`、`entry_scope_unsupported`、`entry_skeleton_unverified`、`entry_skeleton_mismatch`、`resume_skeleton_mismatch`、`resume_skeleton_not_cut`、`resume_skeleton_no_previous`、`resume_not_in_action_scope`、`resume_entry`（信息字段）。
+**动态 entry / 续写（详细见 resume 册）**：`text_resume_dynamic_only`、`resume_dynamic_only`（手写 resume 已停用）；`entry_required`、`entry_without_resume`、`entry_not_found`、`entry_ambiguous`、`entry_path_invalid`、`entry_not_in_action_scope`、`entry_at_flow_start`、`entry_scope_unsupported`、`entry_skeleton_unverified`、`entry_skeleton_mismatch`、`resume_skeleton_identity_missing`（旧状态缺陷：期望骨架缺卡指称）；`resume_entry`（信息字段）。旧的 `resume_skeleton_mismatch`/`resume_skeleton_not_cut`/`resume_skeleton_no_previous`/`resume_not_in_action_scope` 仅历史状态/防御代码可能产生，手写 resume 已无法进入该路径。
 
 **提交层（最终 JSON / flow_tool 结果）**：`flow_entry_unmapped`（entry 首步对不上当前 prompt/offers）、`choice_flow_mismatch`（写了 choice 但与 flow 入口推导不一致）、`single_step_flow`/`resolution_incomplete` 同校验层。
 
-**warning（不改 ok）**：`card_ref_ambiguous`（消歧）、`no_observation`（静态编译无 obs，资源推演跳过）、`effect_not_modeled`（静态不跑卡效）、`phase_anchor_conditional`、`mechanic_auto_default`、`pending_resolution`、`optimistic_unknown` 相关 assumptions/notes。
+**warning（不改 ok）**：`card_ref_ambiguous`（消歧）、`no_observation`（静态编译无 obs，资源推演跳过）、`effect_not_modeled`（静态不跑卡效）、`phase_anchor_conditional`、`mechanic_auto_default`、`pending_resolution`、`optimistic_unknown` 相关 assumptions/notes；`spsummon_effect_static_preview`（宏仅静态预览）、`spsummon_effect_candidates_truncated`（尝试上限后停止搜索）、`spsummon_effect_place_unused`（声明 place 但引擎没问落位）、`spsummon_contract_mismatch` / `spsummon_effect_contract_unverified`（契约辅助不一致/缺失，引擎权威）、`spsummon_effect_preferred`（疑似旧平铺但无法证明）。
 
 ## 10. 最少语法清单（写完自查）
 - 顶部没有声明、没有 `steps { }`；每条语句一行，块配对。

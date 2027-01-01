@@ -3,6 +3,64 @@
 
 > 本册是 `ygo-flow-dsl` 的排错分册（load_skill id `ygo-flow-dsl-troubleshooting`）。案例取自 r9–r12 的 events/沙箱（the private reference records；取证副本 the private reference records、`r{9,10,11,12}-flowwork/`）。每个 `flow` 样例由 `the maintainers example verifier` 离线 compile 验证；`flow-bad` 样例断言必须报出指定错误码。
 
+## 按行号定位修改（2027-01-01 起：运行期/推演期错误也带文本行号）
+
+**规则**：parse/compile/validate 错误、`flow_tool compile/dryrun` 结果，以及**运行期中断**（`prompt_mismatch` / `step_no_legal_mapping` / `resolution_incomplete` / `phase_anchor_not_matched` / `opponent_scope_not_matched` / `step_precondition_false` / `prompt_only_mismatch` / `assert_failed` / `flow_blocked_bailout` 等）统一给出 `第 N 行第 M 列（path）｜ 片段: <该行文本>`（结构化字段 `line`/`column`/`snippet`/`path`；`flow_interrupt` 事件也带这些字段）。多步错误每条各自带行号；`resolution_incomplete` 若是“步骤已用尽但动作未结算”，指向仍在飞行的动作那一步；动态 `resume:true + entry` 的续写错误用 path_map_rev 映射回**模板文件**的行号。JSON 内联提交、没有源文本的 flow 只能给 canonical `path`/`step` 兜底（此时应改用 `.flow` 文本文件）。
+
+**收到行号后怎么做**：
+1. 先 `flow_tool read` 该文件（或使用已展示在上下文里的文件内容），定位第 N 行附近 2–3 行，确认该语句属于哪个动作的 `effect{}`、当前真实 prompt/offers 是什么。
+2. **只改出错的那一行/该步骤（及其紧邻的 follow/effect 块）**：该移进 `effect{}` 的移进去，该删的删，该换卡/换 `zone` 的改参数；不要凭 `step` 序号或 JSON path 猜位置，也不要整文件重写/重建。
+3. 若错误指向 `effect{}` 里的某个 `select_card`/`option`，但当前 prompt 已经变成 `select_idle`，说明该结算步骤多余或时机不对：按行删掉，或移回上一个动作的 `effect{}`，不要继续加步骤。
+4. 改完立即 `flow_tool compile`（有真实快照时会自动 dryrun）；错误行号变了就按新行号重新 read 再改。多步错误（例如 dryrun 报多个 action 未结算）逐条按各自行号处理，全部修完再提交。
+5. r13 教训：sky-20 在 18:28:16 `prompt_mismatch` 只拿到 `step` JSON，没有行号，模型花了 18:29:30–18:30:35 约 138s 读取/推断到底是多步 effect 里的哪一行，随后整份重写；现在事件/提示会直接标 `第 20 行（steps[2].follow[1].op）｜ 片段: select_card 63166095 count=1 zone=grave` 之类的精确位置。
+
+## 案例 0.2（2027-01-01）效果特召旧平铺 / 宏未验证
+**报错**：`spsummon_legacy_flat_rejected`（带 `line`/`column`/`snippet`/`suggestion`；`legacy_code=spsummon_effect_required`）或 `spsummon_effect_unverified`。
+- 旧平铺：在 `activate X` / `chain X` 的 `effect{}` 里直接写了被效果特召卡的目标 `select_card`、`place`，随后又写 `effect_yes`/`effect_no`/`chain A`（被召唤卡的登场触发窗口）——且契约/引擎证明该特召可被宏表达。authoring 源码/工作 flow 一律硬拒；canonical 库 JSON 与 `library:` 资产不拒；多目标/同时触发其他卡/对手选择等宏不可表达的通用写法也不拒。
+- **修法**：按 `suggestion` 把被召唤卡的登场触发步骤收进宏，特召源自己的步骤（送墓/检索/选卡）留在宏外：
+```flow
+activate 闪刀姬-零衣
+effect {
+  spsummon_effect 76072561 {
+    place zone=monster column=5
+    chain 76072561 { effect { select_card [闪刀起动-交闪] } }
+  }
+}
+```
+（不发动可选登场诱发写 `spsummon_effect 76072561 { }` / `{ pass }`。）
+- **未验证**：`spsummon_effect_unverified` 表示当前 compile/dryrun 没有当前快照/真实引擎（只有静态预览，warning `spsummon_effect_static_preview`）。先用有当前对局快照的 `flow_tool compile`/`dryrun`（或 `flow_file` 提交时控制器会重新编译展开）；拿不到快照就改用显式 `select_card`/`place`/`effect_*`/`chain` 写法。`spsummon_effect_ambiguous` 表示多个展开候选都被引擎接受但作答不同 → 显式写 `effect_yes`/`effect_no` 或删掉冲突的 `auto` 映射。
+- **块内归属错误**：`spsummon_effect_scope_violation` 表示块内写了别的卡/外层特召源的步骤（块顶只允许 place/pass/effect_*/chain <被召唤卡>；结算步骤进 chain 的 effect{}）；`spsummon_effect_target_not_offered` 表示当前 select_card prompt 上没有这张卡的合法 offer（确认卡在额外/手牌/卡组/墓地且可被该效果特殊召唤；若它是特召源自己的其他选卡，写在宏之前）。
+## 案例 0.1（r13，2027-01-01）连刀契约曾平铺 4 个 select_card 且缺 select_place → 反复 prompt_mismatch / 猜 place
+
+**观战现场（r13 `s1-1382fc9-20270101-r13`，sky-12 `s-20270101-182624-9163`）**：
+- 18:28:52 首次写 `t1x.flow`，把连刀写成 `select_card 衍生物 → select_card 零露 → select_card 检索`（3 次）+ 没写 place；18:28:54 compile `prompt_mismatch`（第 3 个 select 实际是零露的诱发检索，不该塞进连刀 effect）。
+- 18:29:17 改成 `effect_yes + select_card` 仍在连刀 effect 内 → 18:29:18 `text_scope_violation`（effect_yes 写在顶层），18:29:23 `prompt_mismatch`（当前 select_idle）。
+- 18:29:53 又写 3 个 select_card → 18:29:54 `prompt_mismatch`。
+- 18:30:30 去掉第 3 个 select_card，保留 2 个 select_card、仍未写 place → dryrun 18:30:31 `ok:true` 但警告 `mechanic_auto_default select_place`（引擎确实问了落位，只由默认链自动回答）。
+- 18:30:37/18:30:50/18:30:54 加了 `place zone=monster column=5`，但把零露检索塞回连刀 effect → 18:30:57 `prompt_mismatch`；18:31:04/18:31:08 删掉多余 select 后 18:31:12 才提交成功。
+- 这段 authoring（18:28:35–18:31:12，140s）共 19 次 llm_call / LLM 时长约 166.5s；该决策 usage 累计 prompt 770,428 tokens、completion 22,781 tokens；10 次 flow_write、6 次 compile/dryrun（5 次失败：1 compile + 4 dryrun；1 次带隐式 place warning 通过）。
+- sky-20 同轮也有同型错误：先写 3 个 select_card 塞进连刀 effect，18:28:16 `prompt_mismatch` 中断；18:29:30–18:30:35 重新规划（6 次 llm_call / 138s）才删掉多余 select。
+
+**根因（契约三缺陷）**：① Lua if/elseif/elseif 三个互斥分支被平铺进 prompts[]，summary 写「select_card×4」，模型照抄成 4/3 个 select_card；② `Duel.SpecialSummon(...,0x60)` 的隐式 `select_place` 完全没写进契约，模型只能从 dryrun warning 猜；③ 分支条件（tg2/tg3/tg4）不可读。
+
+**修复**：提取器现在给每个 prompt 标 branch/branch_path/branch_condition（连刀：if#1 `tg2 非空`、elseif#2 `tg3 存在且非空`、elseif#3 `tg4 存在且非空`），summary 写「正常路径会问 select_card、select_card、select_place(隐式，可能)；分支变体…」，并在 `Duel.SpecialSummon` 位置插入 `select_place implicit=true` 提示；card_contracts 注入行显示 `问 select_card→select_card→select_place(隐式)`。
+
+**正确形态（本地真实 dryrun 验证）**：正常路径固定 2 次 select_card + place：
+
+<!-- dsl-example: {} -->
+```flow
+activate 9726840
+effect {
+  select_card card_id=34433770 count=1 zone=field
+  select_card card_id=76072561 count=1 zone=extra
+  place zone=monster column=5
+}
+end
+```
+
+（`place 0` 也可；`zone=extra` 不能落位。若在 交闪→大黄蜂→连刀 的组合里，见 actions-and-chains §1.2 的完整快照验证样例。）
+
+
 ## 案例 0（r12，2027-01-01 已支持单卡糖）`select_card 卡名` / `select_card 76072561` → 旧版 `text_bad_positional`
 **原始输出**（r12 观战，模型写成不带列表的单卡位置参数）：
 ```text
@@ -79,6 +137,7 @@ activate 9726840                         # 闪刀起动-连刀
 effect {
   select_card card_id=34433770 count=1 zone=field   # 闪刀亚式-双纽闪门
   select_card card_id=76072561 count=1 zone=extra   # 闪刀姬=零露
+  place zone=monster column=5
 }
 end
 ```
@@ -92,6 +151,7 @@ activate 9726840                         # 闪刀起动-连刀
 effect {
   select_card [34433770] count=1 zone=field   # 闪刀亚式-双纽闪门
   select_card [76072561] count=1 zone=extra   # 闪刀姬=零露（整数=card_id）
+  place zone=monster column=5
 }
 end
 ```
@@ -104,6 +164,7 @@ activate 9726840
 effect {
   select_card ["闪刀亚式-双纽闪门"] count=1 zone=field
   select_card ["闪刀姬=零露"] count=1 zone=extra
+  place zone=monster column=5
 }
 end
 ```
@@ -197,14 +258,17 @@ end
 summon 26077387                          # 闪刀姬-零衣
 activate 26077387
 effect {
-  select_card card_id=63288573 count=1 zone=extra index=0   # 闪刀姬-燎里
-  effect_yes
-  select_card card_id=34433770 count=1 zone=grave          # 闪刀亚式-双纽闪门
+  spsummon_effect 63288573 {              # 零衣效果特殊召唤 闪刀姬-燎里
+    place zone=monster column=5
+    chain 63288573 { effect { select_card card_id=34433770 count=1 zone=grave } }   # 燎里登场检索
+  }
 }
 activate 9726840                         # 闪刀起动-连刀
 effect {
-  select_card card_id=63288573 count=1 zone=monster index=0 # 燎里在怪兽区时
-  select_card card_id=8491308 count=1 zone=extra index=0    # 闪刀姬-飒天
+  select_card card_id=63288573 count=1 zone=monster index=0 # 连刀：自己场上1张卡送墓（宏外）
+  spsummon_effect 8491308 {               # 连刀效果特殊召唤 闪刀姬-飒天
+    place zone=monster column=5
+  }
 }
 set_spell 34433770
 end
@@ -244,6 +308,7 @@ end
 activate 9726840
 effect {
   select_card [闪刀姬-燎里, 闪刀姬-雫空] count=2
+  place zone=monster column=5
 }
 end
 ```
@@ -315,6 +380,7 @@ activate 9726840                         # 闪刀起动-连刀
 effect {
   select_card card_id=34433770 count=1 zone=field   # 自己场上的 双纽闪门（按实际场面）
   select_card card_id=90673288 count=1 zone=extra   # 闪刀姬-雫空
+  place zone=monster column=5
 }
 end
 ```
@@ -364,6 +430,7 @@ activate 9726840
 effect {
   select_card card_id=34433770 count=1 zone=field
   select_card card_id=90673288 count=1 zone=extra   # 闪刀姬-雫空
+  place zone=monster column=5
 }
 set_spell 98338152
 end
@@ -387,34 +454,30 @@ end
 
 当时旧语法以 allow_short 续写放行、dryrun 也能过（16:51:41 `flow_started` source=llm_continue），但观战看到的就是「没头没尾」：文件里没有外层动作/结算作用域。r12 同型还有 sky-03 的 `t1_cont3.flow`（llm_replan@select_card）。
 
-**根因**：`select_card` 是结算提示步骤，只能在触发它的动作的 `effect {}`/`cost {}` 内；旧 allow_short 短续写允许了「只有提示步骤」的顶层文件，把中断动作的结算上下文丢掉了。用户 2027-01-01 裁定：结算提示步骤不允许顶层裸写；中断续写必须保骨架（文件内 `resume`）或走动态 entry；`return unknown` 也只能写在产生未知的 `effect {}` 内。
+**根因**：`select_card` 是结算提示步骤，只能在触发它的动作的 `effect {}`/`cost {}` 内；旧 allow_short 短续写允许了「只有提示步骤」的顶层文件，把中断动作的结算上下文丢掉了。用户 2027-01-01 裁定：结算提示步骤不允许顶层裸写。随后同日的「禁用手写 resume」裁定进一步关闭了文件内 resume 渠道：**续写只能在提交 JSON 用 `resume:true`+`entry` 动态指定起点**（flow 文件=纯计划模板）；`return unknown` 仍只能写在产生未知的 `effect {}` 内。
 
 **修法（任选其一）**：
-1. 文件内 resume 保骨架——把上一段外层动作原样写回，在 `effect {}` 当前退出点放裸 `resume`，再写续写步骤（前缀是已执行上下文，**不要**把上一段的 `return unknown` 写进前缀，它在 resume 之前会终止解析）：
+1. 动态 entry（唯一续写方式）：对同一模板/库 ref 提交 `resume:true` + `entry`（entry 指向能回答当前 prompt 的步骤；见 resume 册 §3）；模板本身保持纯计划、不写 resume。下例用元数据演示同一个模板动态编译后缀（`dsl-example` 是验证标注，不是 flow 语法）：
 
-<!-- dsl-example: {"allow_short": true} -->
+<!-- dsl-example: {"resume": true, "entry": "select_card id:34433770", "allow_short": true} -->
 ```flow
 # ygo-flow-text/3.0
 phase Draw {
-  chain 20508881 {                       # 绚岚之见神（骨架：与上一段尾部 action 链一致）
+  chain 20508881 {                       # 绚岚之见神（模板正文：纯计划，不写 resume）
     effect {
       option 0
-      resume
-      select_card [34433770] count=1     # 续写：回答当前 select_card prompt
-      activate 63166095
-      effect { select_card [9726840] count=1 zone=deck }
-      end
+      select_card card_id=34433770 count=1   # 续写：回答当前 select_card prompt
     }
   }
 }
 ```
 
-2. 不改正文：对同一模板/库 ref 提交 `resume:true` + `entry`（entry 指向能回答当前 prompt 的步骤；见 resume 册 §3）。
-3. 若当前焦点不在中断的动作内（已回到 select_idle 等自由决策点）：写一份新的完整动作计划，不要写「只有提示步骤」的文件。
+   对应提交 JSON：`{"flow_file":"library:SkyStriker2026/t1","resume":true,"entry":"select_card id:34433770"}`。
+2. 若当前焦点不在中断的动作内（已回到 select_idle 等自由决策点），或当前 prompt 来自 flow 外的新动作（gate-skip/普通单步/WindBot 动作）：写一份新的完整动作计划，或直接按普通单步回答；不要写「只有提示步骤」的文件，也不要给旧动作补 `select_card`。
 
 ## 规范级高频错误（不一定来自 r9–r11，但同一类）
 ### `chain 灰流丽 { option 0 }` → `chain_unsupported_stmt`
-chain 块只允许 `cost {}`/`effect {}`/嵌套 `chain`/`pass`/`place`/`resume`；提示步骤与 `return unknown` 都写进 `effect {}`（return unknown 作最后一行）。
+chain 块只允许 `cost {}`/`effect {}`/嵌套 `chain`/`pass`/`place`；提示步骤与 `return unknown` 都写进 `effect {}`（return unknown 作最后一行）。不写 `resume`。
 
 <!-- dsl-example: {"expect_error": "chain_unsupported_stmt"} -->
 ```flow-bad
@@ -425,13 +488,24 @@ chain 9726840 {
 end
 ```
 
-### `resume { ... }` → `text_syntax`
-3.0 的 resume 是裸关键字，不带花括号；全文件最多一个；不能写在 if/while/branch/scope/opp 内。动态续写用提交层 `resume:true` + `entry`，不是文件内语法。
+### 手写 `resume`（裸关键字或 `resume { ... }`）→ `text_resume_dynamic_only`
+2027-01-01 用户裁定：手写 resume 渠道已关闭（会把中断点焊死在模板里、无法复用）。flow 文件里任何位置写 resume（顶层/phase/chain/effect 内）都报 `text_resume_dynamic_only`；JSON 的 `resume` 元数据在 compile/install 报 `resume_dynamic_only`；allow_short 续写路径同样拒。续写只在提交 JSON 用 `resume:true` + `entry` 动态指定起点；flow 文件保持纯计划。
 
-<!-- dsl-example: {"expect_error": "text_syntax"} -->
+<!-- dsl-example: {"expect_error": "text_resume_dynamic_only"} -->
 ```flow-bad
 resume {
   select_card card_id=9726840 count=1
+}
+```
+
+旧式「effect 内裸 resume 保骨架」同样不再合法（示例见 resume 册 §2）：
+
+<!-- dsl-example: {"expect_error": "text_resume_dynamic_only"} -->
+```flow-bad
+activate 26077387
+effect {
+  resume
+  select_card card_id=98829635 count=1 zone=hand
 }
 ```
 
@@ -453,7 +527,7 @@ end
 ```
 
 ## 修错的固定顺序
-1. 看错误 `code` + `line`：`text_*` 是语法/词法（先修这一行）；`unknown_op` 是 op 名/位置；`step_no_legal_mapping`/`prompt_mismatch` 是计划与真实 prompt 不符（看 dryrun 停在哪个 prompt、offers 是什么）。
+1. 看错误 `code` + `line`/`column`/`snippet`（运行期中断同样有）：`text_*` 是语法/词法（先修这一行）；`unknown_op` 是 op 名/位置；`step_no_legal_mapping`/`prompt_mismatch`/`resolution_incomplete` 是计划与真实 prompt 不符（先 read 报错行上下文，再看 dryrun 停在哪个 prompt、offers 是什么）。
 2. 卡指称先换 `card_id`（数字从 observation 的 `id` 取）；还不行再考虑 `zone`/`index`。
 3. 改完立即 `flow_tool compile`/`dryrun`；有真实快照时以 `simulation.level=core`/`card_effects_verified` 为准。
-4. 不要整份重写来“绕过”错误；只改报错指出的行/块，保留已验证主干。
+4. 不要整份重写来“绕过”错误：先 read 第 N 行上下文，只改报错指出的行/块，保留已验证主干；多步错误逐条按各自行号修。

@@ -148,7 +148,7 @@ opp phase Battle on_mismatch=interrupt {
 }
 ```
 
-- `resume` 可以写在 phase 块内（见 resume 册）。`phase` 头把 `phase <name>` 计入 skeleton。
+- flow 文件不写 `resume`（手写渠道已停用；phase 块内也不写）。续写用提交层动态 entry（见 resume 册）。`phase` 头把 `phase <name>` 计入 skeleton。
 - `phase` 块内不要写下一回合的动作；`end` 之后同回合不会再回到 select_idle，`flow_after_end` 会报/告警。
 
 ## 9. 控制流常见错误

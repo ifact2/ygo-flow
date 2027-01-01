@@ -184,3 +184,47 @@
 - flow completed 后下一步会给你一次【流程续写机会】（每个自己回合最多 `YGO_FLOW_CONTINUE_LIMIT`=4 次）；不给 flow 就只是普通单步 LLM。
 - 预写默认主线仍会按原样在每回合自己 Main1 首个 select_idle 启动（source=deck_default）；它不经过 LLM，也不花 LLM 钱。
 
+## 10. 2027-01-01 增补：头注释 meta、chain 语义、spsummon_effect 宏、动态 entry
+
+> 本节记录 2026-12-27 快照之后新增的写作规则。与 §0–§9（旧快照）冲突的地方，以 `skills/ygo-flow-dsl/` 与 `docs/flow-text-3.0.md` 为准：例如 `select_chain` 现在可用 `chain`/`chain_pass` 写；卡组默认 flow 不再自动安装/注入；手写 `resume` 已关闭。
+
+### 10.1 头注释 meta（soft）
+
+- flow 文件第一条执行语句之前的连续注释块可写 `# @intent / @cards / @kind / @requires`（可选 `@axis` / `@when`，`@when` 是合法 JSON）。
+- 写了就必须完整合法（`@kind` 只允许 `line` / `card_template` / `response`；`card_template` / `response` 的 `@cards` 非空）；不写 = untagged，仍可对局、compile、晋升，但不能按卡/轴精准命中。新入库/晋升的资产应补全。
+- 解析后进入 canonical `doc.meta`（schema `ygo-flow-meta/1`），并参与 flow sha；文本与 JSON 的 `meta` 同源。
+
+### 10.2 `chain` = 发动效果（引擎窗口由执行层适配）
+
+- `chain <卡> { effect { ... } }` 表达“发动这张卡的效果”。引擎可能推 `select_chain`，也可能推 `select_effect_yn` / `select_yesno`（`params.card` 指向这张卡）：对同一张卡的 yn 窗口，`chain` 隐含 `yes`，且显式 `chain` 优先于 `auto.select_effect_yn`。
+- `effect { }` 空块 = 明确声明“不发动”该卡的登场诱发；不要为登场诱发写 `effect_yes` / `effect_no` 教学步骤（其它 y/n 窗口仍可用基础步骤）。
+- 未写连锁的己方连锁窗口由执行层按“不连锁”处理；想明确不连锁可写 `chain_pass`。
+
+### 10.3 `spsummon_effect` 编译期宏（效果特召 + 登场诱发）
+
+```flow
+activate <特召源卡>
+effect {
+  spsummon_effect <被特召卡> {
+    place zone=monster column=5
+    chain <被特召卡> { effect { ... } }   # 发动登场诱发；空块/pass = 不发动
+  }
+}
+```
+
+- 语义：把“效果特召 + 目标选择 + 落位 + 登场诱发”作为一个规则语义单元；编译器按当前真实快照展开成 `select_card` / `place` / `effect_yes` / `effect_no` / `chain` / `chain_pass`，运行期与 dryrun 永远看不到 `spsummon_effect` 原语。
+- 作用域：`spsummon_effect` 只能写在产生特召的 `effect { }` 内（顶层、`phase`、`cost {}`、对方假设块内都不允许，`text_spsummon_effect_scope_denied`）；宏块内只允许 `place` / `pass` / `effect_yes` / `effect_no` / `chain <被特召卡>`；`chain` 必须与宏同名；`place` 至多一条；`pass` 与 `chain`/`effect_*` 矛盾。不能直接嵌套另一个宏，被召唤卡效果里的嵌套步骤写进它的 `effect {}`。
+- 验证：有真实快照时由引擎引导展开，只有 `macro_expansion.verified=true`（compile 结果 `macro_verified=true`）才算验证通过；无快照只有静态预览（`spsummon_effect_static_preview` / `needs_engine=true`），不能提交/安装（`spsummon_effect_unverified`）。引擎找不到可证明的展开 → `spsummon_effect_ambiguous` / `spsummon_effect_unresolved`，按错误提示改写或退回显式写法。
+- 旧式平铺写法（在特召源 `effect {}` 里手写被特召卡的 `select_card`/`place`/`effect_*`/`chain` 拼装）可由宏表达时会被硬拒（`spsummon_legacy_flat_rejected`，`legacy_code=spsummon_effect_required`，附改写建议）；无法证明时给出 `spsummon_effect_preferred` 警告。多目标、同时触发多张卡、对手选择等宏不可表达的情况仍用显式通用写法。
+
+### 10.4 手写 `resume` 关闭；续写用提交层动态 entry
+
+- flow 文件是纯计划模板：文本里写 `resume` 报 `text_resume_dynamic_only`；JSON 模板带 `resume` 元数据在 compile/install 报 `resume_dynamic_only`。
+- 续写时不复制、不改模板正文：提交 JSON 用 `{"flow_file":"draft.flow","resume":true,"entry":"activate id:<卡号>"}`（`entry` 定位器：`op [卡名|id:<n>|[a,b]] [#N]`、`phase Main1`，兜底 `path:steps[i].follow[j]` / `n:<N>`）。入口步之前的步骤只作语境不执行；入口步必须匹配当前 prompt + offers。
+
+### 10.5 `end` 与 End 阶段
+
+- `end` = 结束回合；flow 在该步完成。回到我方 End 阶段后，若出现己方 `select_chain` 窗口而 flow 未写步骤，执行层按“未写连锁=不连锁”机械 pass；对方触发的响应链仍按 policy / `opponent_response` flow 处理。
+- 逐行动结算：activate / summon / spsummon 的后续 `select_*` 步骤写在对应动作的 `effect {}` / `cost {}`（或块内控制流）；顶层/phase 直接层裸写结算步骤报 `text_scope_violation`。每个动作都必须推进到结算完成，或合法未知截断。
+- 错误信息带 1-based 行号、列、片段与原因（`line` / `column` / `snippet` / `reason` / `code` / `step` / `path`）；runtime 与 dryrun 摘要也保留这些字段。
+

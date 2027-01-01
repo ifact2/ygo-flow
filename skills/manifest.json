@@ -41,7 +41,7 @@
       "id": "ygo-flow-dsl-syntax",
       "file": "ygo-flow-dsl/references/syntax-core.md",
       "name": "flow DSL 分册：完整语法与错误码",
-      "description": "ygo-flow-dsl 分册：词法/全部 op 与字段/auto/断言/错误码表；不熟语法或报 text_*/unknown_op 时 load_skill",
+      "description": "ygo-flow-dsl 分册：词法/全部 op 与字段/auto/断言/头注释 meta/spsummon_effect 宏/错误码表；不熟语法或报 text_*/unknown_op 时 load_skill",
       "kind": "general",
       "mode": "manual",
       "keywords": [],
@@ -71,7 +71,7 @@
       "id": "ygo-flow-dsl-resume",
       "file": "ygo-flow-dsl/references/resume-and-entry.md",
       "name": "flow DSL 分册：resume 与动态 entry",
-      "description": "ygo-flow-dsl 分册：裸 resume 原位续写/动态 entry 定位器/骨架/冲突矩阵；续写模板时 load_skill",
+      "description": "ygo-flow-dsl 分册：动态 entry 定位器/骨架/冲突矩阵（手写 resume 已关闭）；续写模板时 load_skill",
       "kind": "general",
       "mode": "manual",
       "keywords": [],
@@ -116,6 +116,61 @@
         "flow_authoring",
         "rule_reasoning"
       ]
+    },
+    {
+      "id": "ygo-asset-curation",
+      "file": "ygo-asset-curation/SKILL.md",
+      "name": "资产整理（复盘专用，按需 load_skill）",
+      "description": "复盘整理 flow/经验资产：功能唯一/决策分明、重复合并 replace/deprecate、先验证再持久化、补 @intent/@cards/@kind/@requires 元数据；复盘时按需加载（不常驻 review prompt）",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [],
+      "load_when": [],
+      "scope": "review"
+    },
+    {
+      "id": "ygo-asset-curation-flow",
+      "file": "ygo-asset-curation/references/flow-curation.md",
+      "name": "资产整理分册：flow 整理规则",
+      "description": "ygo-asset-curation 分册：flow 功能唯一/判重/合并/replace/deprecate；复盘整理 flow 库时 load_skill",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [],
+      "load_when": [],
+      "scope": "review"
+    },
+    {
+      "id": "ygo-asset-curation-experience",
+      "file": "ygo-asset-curation/references/experience-curation.md",
+      "name": "资产整理分册：经验脚本整理规则",
+      "description": "ygo-asset-curation 分册：经验脚本唯一性/合并/停用/META/测试；整理经验资产时 load_skill",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [],
+      "load_when": [],
+      "scope": "review"
+    },
+    {
+      "id": "ygo-asset-curation-meta",
+      "file": "ygo-asset-curation/references/meta-guide.md",
+      "name": "资产整理分册：meta 补写指南",
+      "description": "ygo-asset-curation 分册：flow 头注释 @intent/@cards/@kind/@requires 与经验 META 补写/校验；补 meta 时 load_skill",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [],
+      "load_when": [],
+      "scope": "review"
+    },
+    {
+      "id": "ygo-asset-curation-verify",
+      "file": "ygo-asset-curation/references/verification-checklist.md",
+      "name": "资产整理分册：验证清单",
+      "description": "ygo-asset-curation 分册：compile/dryrun/宏/经验测试/元数据校验命令与通过标准；持久化前 load_skill",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [],
+      "load_when": [],
+      "scope": "review"
     }
   ]
 }

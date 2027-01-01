@@ -16,7 +16,7 @@
 | 同一模板本局已打到中途，只想换续写起点 | 同一 `flow_file` + 顶层 `"resume":true` + `"entry":"<定位器>"` | 不复制、不改正文 |
 | 缺卡或需要删/换 1-2 步 | 先 `library_read` 看 `diff`/`diff_text`；`flow_tool write` 带 `from_library` 复制到沙箱副本；最小改动后 compile/dryrun 提交副本 | 复制副本，只改缺的 1-2 步 |
 
-**禁止从零重写已验证主干**；**不要改库里的模板**；**不要给库模板正文塞 resume**。
+**禁止从零重写已验证主干**；**不要改库里的模板**；**不要给库模板正文塞 resume**（模板带 resume 元数据会被拒 `resume_dynamic_only`；文本手写 resume 报 `text_resume_dynamic_only`）。
 
 ## 3. 工具调用形
 ```json
@@ -108,6 +108,6 @@ end
 | 直接写了 `flow_file:"library:..."` 但没先确认是否缺卡 | 先 `library_read` 看 `missing_cards`/`diff`；缺卡走副本 |
 | `from_library` 复制后把整份模板重写 | 只删/换缺卡对应的 1-2 步；保留已验证主干 |
 | entry 写了卡名但模板是 `card_id` | 改 `id:<n>` 或用 `path:steps[i]` |
-| 库模板正文里写了 `resume` | 库模板只存纯计划；续写用提交层 `resume:true`+`entry` |
+| flow 文件/库模板正文里写了 `resume` | 手写渠道已关闭（compile/install 拒）；库模板只存纯计划；续写用提交层 `resume:true`+`entry` |
 | 把库 flow 的“完全匹配”误判为部分匹配并 `resume:true` 从第一步开始 | 完全匹配直接 ref 整份执行（`entry_at_flow_start` 会打回） |
 | 副本编译通过就以为板上钉钉 | `compile` 在无快照时只是静态；提交后真实 dryrun/运行期仍可能 `step_no_legal_mapping`，用 `flow_tool dryrun` 验证 |
