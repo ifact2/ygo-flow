@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 YgoPlayer contributors
+# ygo-flow-text/3.0 teaching example: Live☆Twin (all card names, no card_id).
+# Card names come from the OCG card database; this repository ships no card data.
+# Without a duel snapshot the spsummon_effect macro only produces a static preview.
+# 示例：通召小红（直播☆双子 璃拉）→ 小红①从卡组特召小蓝（直播☆双子 姬丝基勒）
+# 对手连锁 灰流丽；我方从手牌连锁 直播☆双子 璃拉·甜蜜 无效它。
+# 连锁逆序：甜蜜无效灰流丽 → 小红①通过 → 小蓝从卡组特召成功（小蓝①本示例不发动）。
+summon "直播☆双子 璃拉"
+chain "直播☆双子 璃拉" {                 # CL1 小红①：从手卡·卡组把 1 只「姬丝基勒」怪兽特殊召唤
+  opp chain 灰流丽 {                       # CL2 对手灰流丽（期望的对手动作）
+    chain "直播☆双子 璃拉·甜蜜" {           # CL3 我方手牌连锁：无效对手这个效果
+      effect { }
+    }
+    effect { }
+  }
+  effect {
+    spsummon_effect "直播☆双子 姬丝基勒" {  # 小红①效果特召小蓝（目标/落位/登场诱发由宏处理）
+      place zone=monster column=5
+      # 空块 = 不发动小蓝①；要发动就写 chain "直播☆双子 姬丝基勒" { effect { ... } }
+    }
+  }
+}
+end

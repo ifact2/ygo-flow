@@ -1,0 +1,26 @@
+# ygo-flow-text/3.0
+# @intent: 直播☆双子展开：通召小红，效果特召小蓝并处理登场诱发；对手灰流丽时用甜蜜反制
+# @cards: 73810864, 36326160, 82699999, 14558127
+# @kind: line
+# @requires: 手牌有小红；卡组有小蓝；手牌有甜蜜可对应灰流丽
+# @when: {"phase_in": ["Main1"]}
+#
+# 教学示例：无对局快照时 spsummon_effect 只有静态预览（macro verified=false），
+# 不能当作卡效已验证；有快照时由编译器按真实引擎展开。
+
+summon "直播☆双子 璃拉"
+chain "直播☆双子 璃拉" {                 # CL1 小红①：效果特召小蓝
+  opp chain "灰流丽" {                       # CL2 对手灰流丽（期望的对手动作）
+    chain "直播☆双子 璃拉·甜蜜" {           # CL3 我方手牌连锁：无效对手这个效果
+      effect { }
+    }
+    effect { }
+  }
+  effect {
+    spsummon_effect "直播☆双子 姬丝基勒" {  # 效果特召 + 登场诱发由一个规则语义宏表达
+      place zone=monster column=5
+      # 空块 = 不发动小蓝①；要发动就写 chain "直播☆双子 姬丝基勒" { effect { ... } }
+    }
+  }
+}
+end

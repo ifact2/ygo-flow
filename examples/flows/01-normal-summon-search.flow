@@ -1,0 +1,30 @@
+# ygo-flow-text/3.0
+# @intent: 通召检索主轴：通常召唤检索者，用检索效果找到核心动点，然后进入战阶
+# @cards: 神艺学徒 菲茵美特, 神艺学都 神艺学园, 无垢大艺术-「黄昏之变幻」
+# @kind: line
+# @requires: 手牌有通常召唤点；检索对象仍在卡组；神艺学都可发动
+# @when: {"phase_in": ["Main1"]}
+#
+# 教学示例：卡名来自 OCG 完整卡库（cards.cdb），本仓库不附带卡数据。
+# 效果步骤只写结构骨架；真实命中率/合法性以你自己的 cards.cdb 与真实引擎 dryrun 为准。
+
+auto {
+  select_card count=min
+  select_option index=0
+  select_position position=face_up_attack
+}
+
+summon "神艺学徒 菲茵美特"
+effect {
+  select_card "神艺学都 神艺学园" count=1
+}
+
+activate "神艺学都 神艺学园"
+effect {
+  select_card "无垢大艺术-「黄昏之变幻」" count=1
+}
+
+battle
+attack any prefer=max_atk
+end_battle
+end

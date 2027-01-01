@@ -1,0 +1,16 @@
+# ygo-flow-text/3.0
+# @intent: 对方回合响应：对方发动增殖的G时用灰流丽无效
+# @cards: 14558127, 23434538
+# @kind: response
+# @requires: 对方回合 select_chain 窗口；手牌有灰流丽；对方发动增殖的G
+#
+# 教学示例：对方回合 select_chain authoring 用 opponent_response 模式编译
+# （flow_tool compile 传 opponent_response=True / compile_flow_text(..., opponent_response=True)）；
+# 普通己方回合 compile 会因没有已承诺动作报 single_step_flow，这是期望行为。
+
+opp chain "增殖的G" {
+  chain "灰流丽" {
+    effect { }
+  }
+  effect { }
+}

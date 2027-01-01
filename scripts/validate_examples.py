@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 YgoPlayer contributors
-"""Validate examples/flows/*.json against a cards.cdb and deck .ydk files.
+"""Validate examples/flows/*.flow with the public text DSL parser/compiler.
 
-You supply the card data; this repository ships none.  Usage:
+Card names in the examples are illustrative (OCG card names); this repository
+ships no card data.  Pass your own cards.cdb (or point YGOPRO_DIR at a YGOPro
+directory) to resolve them; without card data only syntax/static checks run.
 
-    python scripts/validate_examples.py /path/to/cards.cdb [decks_dir]
+Opponent-response examples (03-*) are compiled with opponent_response=True.
+Exit status is 0 only when every flow parses and compiles with ok=true.
 
-decks_dir defaults to examples/decks.  Exit status is 0 only when every flow
-validates.
+Usage:
+    python scripts/validate_examples.py [/path/to/cards.cdb]
 """
 import glob
 import json
@@ -18,46 +21,55 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-from ygo_flow import flow  # noqa: E402
+from ygo_flow import flow, flow_compile, flow_text  # noqa: E402
 
 
-def deck_ids(path):
-    ids = set()
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            s = line.strip()
-            if s.isdigit():
-                ids.add(int(s))
-    return ids
+def _resolve_cdb(value):
+    if not value:
+        return None
+    cand = value if os.path.isfile(value) else os.path.join(value, "cards.cdb")
+    return cand if os.path.isfile(cand) else None
 
 
 def main(argv):
-    cdb_path = argv[1] if len(argv) > 1 else "/path/to/cards.cdb"
-    decks_dir = argv[2] if len(argv) > 2 else os.path.join(ROOT, "examples", "decks")
-    db = flow.CardDB(cdb_path)
-    files = sorted(glob.glob(os.path.join(ROOT, "examples", "flows", "*.json")))
+    raw = argv[1] if len(argv) > 1 else os.environ.get("YGOPRO_DIR")
+    cdb_path = _resolve_cdb(raw)
+    if raw and not cdb_path:
+        print(json.dumps({"error": "cards.cdb not found", "input": raw}, ensure_ascii=False))
+        return 2
+    db = flow.CardDB(cdb_path) if cdb_path else None
+    files = sorted(glob.glob(os.path.join(ROOT, "examples", "flows", "*.flow")))
     rows = []
     ok = True
-    for p in files:
-        with open(p, "r", encoding="utf-8") as f:
-            doc = json.load(f)
-        deck = doc.get("deck")
-        ydk = os.path.join(decks_dir, "AI_" + str(deck) + ".ydk")
-        if not os.path.exists(ydk):
-            ydk = os.path.join(decks_dir, str(deck) + ".ydk")
-        ids = deck_ids(ydk) if os.path.exists(ydk) else set()
+    for path in files:
+        name = os.path.basename(path)
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        opponent_response = name.startswith("03-")
         try:
-            flow.validate_flow(doc, deck=deck, card_db=db, deck_ids=ids)
-            rows.append({"file": os.path.basename(p), "flow_id": doc.get("id"),
-                         "deck": deck, "deck_cards": len(ids), "valid": True})
-        except flow.FlowError as exc:
+            flow_text.parse_flow_text(text, card_db=db)
+            res = flow_compile.compile_flow_text(
+                text, deck="ExampleDeck", card_db=db,
+                opponent_response=opponent_response)
+            row = {"file": name, "ok": bool(res.get("ok")),
+                   "errors": res.get("errors") or [],
+                   "opponent_response": opponent_response,
+                   "card_db": bool(db)}
+            macro = res.get("macro_expansion")
+            if isinstance(macro, dict):
+                row["macro_expansion"] = {k: macro.get(k) for k in
+                                         ("strategy", "verified", "needs_engine")}
+            if not row["ok"]:
+                ok = False
+        except Exception as exc:  # parser/compiler diagnostics are data
             ok = False
-            rows.append({"file": os.path.basename(p), "flow_id": doc.get("id"),
-                         "deck": deck, "deck_cards": len(ids), "valid": False,
-                         "errors": exc.errors})
+            row = {"file": name, "ok": False,
+                   "errors": [{"code": type(exc).__name__,
+                               "message": str(exc)[:300]}]}
+        rows.append(row)
     print(json.dumps({"schema": "ygo-flow-validation/1", "cdb": cdb_path,
-                      "decks_dir": decks_dir, "valid_all": ok,
-                      "count": len(rows), "rows": rows}, ensure_ascii=False, indent=1))
+                      "valid_all": ok, "count": len(rows), "rows": rows},
+                     ensure_ascii=False, indent=1))
     return 0 if ok else 1
 
 

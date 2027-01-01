@@ -1,0 +1,21 @@
+# ygo-flow-text/3.0
+# @intent: 结束回合：排好盈彩月夜抽卡顺序后直接结束，End 阶段己方窗口机械 pass
+# @cards: 未眠之城的『盈彩月夜』, 盈彩月夜之群星
+# @kind: line
+# @requires: 手牌有未眠之城；卡组有群星；当前为 Main1 自由时点
+# @when: {"phase_in": ["Main1"]}
+#
+# 教学示例：end = 结束回合。flow 执行 end 后，本回合 End 阶段由我方发起的
+# select_chain 窗口由执行层机械 pass（强制窗口取首个 forced）；对方触发的响应不受影响。
+# 想在 End 阶段行动，可在 end 之后写 chain 卡名 { effect { ... } } 或 chain_pass / phase End。
+
+auto {
+  select_card count=min
+  select_option index=0
+}
+
+activate "未眠之城的『盈彩月夜』"
+effect {
+  select_card "盈彩月夜之群星" count=1
+}
+end

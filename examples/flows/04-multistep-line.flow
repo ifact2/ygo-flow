@@ -1,0 +1,29 @@
+# ygo-flow-text/3.0
+# @intent: 亚马逊检索展开线：叫声找王女，通召王女再找叫声，战阶攻击
+# @cards: 57312333, 84539520
+# @kind: line
+# @requires: 手牌有亚马逊的叫声；卡组有亚马逊王女
+# @when: {"phase_in": ["Main1"]}
+#
+# 教学示例：多步展开线（phase 锚定 Main1 → Battle）。
+
+auto {
+  select_card count=min
+  select_option index=0
+  select_position position=face_up_attack
+}
+
+phase Main1 {
+  activate "亚马逊的叫声"
+  effect {
+    select_card "亚马逊王女" count=1
+  }
+  summon "亚马逊王女"
+  effect {
+    select_card "亚马逊的叫声" count=1
+  }
+}
+phase Battle {
+  attack any prefer=max_atk
+}
+end
