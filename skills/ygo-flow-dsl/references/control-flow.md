@@ -75,7 +75,7 @@ end
 | 布尔 | `chain_empty`、`you_field_empty`、`opponent_field_empty`、`you_main_monster_empty`、`opponent_main_monster_empty`、`opponent_wall_monster`、`opponent_nonwall_monster` |
 | 回合方 | `turn_player == you` / `turn_player == opponent` |
 | 阶段 | `phase in [Main1, Battle]`（阶段名列表） |
-| 卡名 | `you_hand_names_any [...]`、`you_hand_names_all [...]`、`you_gy_names_any [...]`、`you_gy_spell_names_any [...]`、`you_extra_names_any [...]`、`you_field_names_any [...]`、`opponent_field_names_any [...]`、`opponent_gy_names_any [...]` |
+| 卡名 | `you_hand_names_any [...]`、`you_hand_names_all [...]`、`you_gy_names_any [...]`、`you_gy_spell_names_any [...]`、`you_extra_names_any [...]`、`you_field_names_any [...]`、`opponent_field_names_any [...]`、`opponent_gy_names_any [...]`；**单卡糖**：只有一张卡时可省列表，如 `you_hand_names_any 灰流丽` 等价 `you_hand_names_any [灰流丽]`（多卡仍必须 `[..]`；条件只按卡名匹配，整数仍报 `text_bad_condition`） |
 
 注意：
 - 只有 `>=`/`<=` 的变量写 `==`/`>`/`<` 会按定义推导；`you_gy_count`、`opponent_gy_count` 只支持 `>=`（没有上界）。
@@ -83,7 +83,7 @@ end
 - 未知运行时按安全三值（unknown=false）；dryrun 乐观未知模式会按 true 推演并记 assumptions（不是保证）。
 
 ## 6. `return unknown`（唯一提前退出）
-- 必须是**最后一条可执行语句**；可写在动作/chain/phase 块的尾部。
+- 必须写在**产生未知的行动的 `effect {}`（或 `cost {}`）块内最后一条可执行语句**（含这些块内 if/while/branch 的分支）；写在文件顶层/phase 直接层/chain 直接层/动作头之外会报 `text_scope_violation`。
 - 只有该行动/效果结算中**已经实际引入未知信息**（抽卡身份 `drawn_card_identity`、对方隐藏选择 `opponent_unknown_choice`）且该操作已执行，才允许截断；否则停在结算提示会被 dryrun 判 `resolution_incomplete`。
 - 没有单独的 cut/exit op；不要为了“先结束看看”乱写 `return unknown`。
 - 运行期未知变已知后，会在下一个结算提示提供一次 `flow_continue` 续写机会。
@@ -92,8 +92,10 @@ end
 ```flow
 # 见神抽牌引入未知后，在剩余结算前截断（真实写法需按当前快照/dryrun 验证）
 activate 20508881                        # 绚岚之见神
-effect { option 0 }
-return unknown
+effect {
+  option 0
+  return unknown
+}
 ```
 
 ## 7. `assert` 断言检查点
@@ -120,7 +122,7 @@ end
 - phase 头是**执行锚点，不是安装条件**；头不消耗 prompt，块内首步回答当前 prompt。匹配 = 当前回合方是我方 + `obs.phase` 命中（Battle 覆盖 BattleStart/BattleStep/Damage/DamageCal/Battle）+ 当前 prompt 是该阶段决策面（Draw/Standby/End→`select_chain`；Main1/Main2→`select_idle`；Battle→`select_battle`/`select_chain`）。
 - 严格顺序：锚前的中间 prompt 必须由前序块/`flow.auto`/policy 覆盖，否则 `phase_anchor_not_matched` 中断→replan（不会自动等待/跳过）。
 - 已承诺结构：phase 块内带卡 `chain 卡名 { ... }`（非 chain_pass）或动作 op 才算；只有 `pass`/`chain_pass`/纯提示仍算 trivial → 己方回合 `single_step_flow` 拒绝。空块 `empty_phase_block`、非法名 `phase_name_invalid`、非顶层 `phase_not_allowed_here`。
-- 锚定内带卡 chain 也按逐行动结算：真实 dryrun 必须证明结算完成或合法未知截断（`return unknown` 作最后语句）。
+- 锚定内带卡 chain 也按逐行动结算：真实 dryrun 必须证明结算完成或合法未知截断（`return unknown` 写在产生未知的 effect{} 内最后一行）。
 - `opp phase <name> on_mismatch=skip|interrupt { ... }`（`on_mismatch` 可省，默认 skip）：匹配**对方进入该阶段**时点（对手回合，obs-diff `phase_enter`）；dryrun 驱动对方转阶段，运行期只匹配、只执行我方步骤。**不要写方括号**；实际语法就是 `opp phase Battle on_mismatch=interrupt { ... }`。
 
 <!-- dsl-example: {} -->
@@ -128,9 +130,11 @@ end
 # ygo-flow-text/3.0
 phase Draw {
   chain 20508881 {                       # 绚岚之见神
-    effect { option 0 }
+    effect {
+      option 0
+      return unknown
+    }
   }
-  return unknown
 }
 ```
 
@@ -154,7 +158,7 @@ opp phase Battle on_mismatch=interrupt {
 | `text_missing_condition` | `if { ... }` / `while max_iters=...` 缺条件 | 写条件表达式 |
 | `while` 缺 `max_iters` | 语法要求安全帽 | 加 `max_iters=N`（1..20） |
 | `phase_not_allowed_here` | phase 写在 if/chain 等块内 | 移到顶层语句序列 |
-| `empty_phase_block` | `phase X { }` 或只有 return unknown/注释 | 块内至少放带卡 chain 或动作 op |
+| `empty_phase_block` | `phase X { }` 或只有注释（phase 直接层写 return unknown 会先报 `text_scope_violation`） | 块内至少放带卡 chain 或动作 op；return unknown 写进 chain 的 effect{} |
 | `phase_anchor_not_matched` | 锚前有中间 prompt 没被前序块/auto/policy 覆盖，或阶段决策面不对 | 先覆盖前序 prompt；确认当前回合/阶段；必要时改用普通步骤/dryrun 验证 |
 | `single_step_flow`（phase 内） | phase 块只有 pass/chain_pass/纯提示 | 换带卡 chain 或动作 op；或不要用 phase 包装单步 |
 | `assert_failed` | 断言与真实状态不符 | 按期望/实际修计划/前提，不要删断言 |

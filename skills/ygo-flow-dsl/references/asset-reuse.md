@@ -61,8 +61,10 @@ activate 63166095                        # 闪刀起动-交闪
 effect { select_card card_id=9726840 count=1 zone=deck }   # 检索 闪刀起动-连刀
 summon 26077387                          # 闪刀姬-零衣
 activate 26077387
-effect { select_card card_id=63288573 count=1 zone=extra }  # 闪刀姬-燎里
-select_card card_id=63166095 count=1 zone=grave            # 回收 闪刀起动-交闪
+effect {
+  select_card card_id=63288573 count=1 zone=extra  # 闪刀姬-燎里
+  select_card card_id=63166095 count=1 zone=grave  # 回收 闪刀起动-交闪
+}
 set_spell 98338152                       # 闪刀机-黑寡妇抓锚
 set_spell 98829635                       # 禁忌的圣冠
 set_spell 5318639                        # 旋风
@@ -84,8 +86,10 @@ activate 63166095
 effect { select_card card_id=9726840 count=1 zone=deck }
 summon 26077387
 activate 26077387
-effect { select_card card_id=63288573 count=1 zone=extra }
-select_card card_id=63166095 count=1 zone=grave
+effect {
+  select_card card_id=63288573 count=1 zone=extra
+  select_card card_id=63166095 count=1 zone=grave
+}
 set_spell 98338152
 end
 ```

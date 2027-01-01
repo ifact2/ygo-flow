@@ -1,7 +1,46 @@
 <!-- SPDX-License-Identifier: MIT -->
-# troubleshooting — r9–r11 真实错误 → 根因 → 修正后可编译正文
+# troubleshooting — r9–r12 真实错误 → 根因 → 修正后可编译正文
 
-> 本册是 `ygo-flow-dsl` 的排错分册（load_skill id `ygo-flow-dsl-troubleshooting`）。案例取自 r9–r11 的 events/沙箱（the private reference records；取证副本 the private reference records、`r{9,10,11}-flowwork/`）。每个 `flow` 样例由 `the maintainers example verifier` 离线 compile 验证；`flow-bad` 样例断言必须报出指定错误码。
+> 本册是 `ygo-flow-dsl` 的排错分册（load_skill id `ygo-flow-dsl-troubleshooting`）。案例取自 r9–r12 的 events/沙箱（the private reference records；取证副本 the private reference records、`r{9,10,11,12}-flowwork/`）。每个 `flow` 样例由 `the maintainers example verifier` 离线 compile 验证；`flow-bad` 样例断言必须报出指定错误码。
+
+## 案例 0（r12，2027-01-01 已支持单卡糖）`select_card 卡名` / `select_card 76072561` → 旧版 `text_bad_positional`
+**原始输出**（r12 观战，模型写成不带列表的单卡位置参数）：
+```text
+[text_bad_positional]: select_card 的位置参数类型不对：'灰流丽' ｜ 片段: select_card 灰流丽
+```
+**根因**：旧解析器只接受 `select_card [names]` 列表；模型写了 `select_card 灰流丽` 或 `select_card 76072561`。**2027-01-01 起支持单卡糖**：凡卡片数组处单张卡可省略列表，`select_card 灰流丽` / `select_card 76072561` 等价于 `select_card [灰流丽]` / `select_card [76072561]`；`select_card names=灰流丽`、`auto { select_card names=灰流丽; select_chain names=76072561 }`、条件 `if you_hand_names_any 灰流丽 { ... }` 同样支持。**多卡/候选优先级仍必须写列表**（`select_card 灰流丽 增殖的G` 仍报 `text_bad_positional`，消息提示写 `select_card [卡A, 卡B]`）；canonical/下游校验/序列化不变（输出规范化为列表），`count`/`zone`/`index`、`select_unselect_card` 映射照旧。
+
+**正例（编译通过）**：
+
+<!-- dsl-example: {} -->
+```flow
+# ygo-flow-text/3.0
+auto {
+  select_card names=灰流丽
+  select_chain names=闪刀起动-连刀
+}
+activate 闪刀起动-交闪
+effect {
+  select_card 闪刀起动-连刀 count=1
+  select_card 76072561 count=1 zone=extra
+  if you_hand_names_any 灰流丽 {
+    select_card names=闪刀机-黑寡妇抓锚
+  }
+}
+end
+```
+
+**反例（多卡不带列表仍被拒）**：
+
+<!-- dsl-example: {"expect_error": "text_bad_positional"} -->
+```flow-bad
+# ygo-flow-text/3.0
+activate 9726840
+effect {
+  select_card 灰流丽 增殖的G
+}
+```
+
 
 ## 案例 1（r11，最高频）`闪刀姬=零露` 裸写 → `text_missing_value` / `text_bad_positional`
 **原始输出**（r11 sky-03 事件，`t1final2.flow` / `t1-rozura.flow`，节选）：
@@ -307,7 +346,7 @@ end
 flow_compile warnings: flow_after_end: [phase 内条件性步骤] 同一回合 end 之后不会再有你的 select_idle 决策，此步骤无法执行  (line 25, steps[5].steps[0], chain 闪刀姬-雫空)
 flow_compile error: step_no_legal_mapping: no legal offer maps to this step: explicit chain step does not map this chain window (line 25, snippet: chain 闪刀姬-雫空 {)
 ```
-**原计划（节选）**：`... set_spell 闪刀起动-连刀` 换行 `end` 换行 `phase End { chain 闪刀姬-雫空 { effect { select_card [...] } } return unknown }`。
+**原计划（节选，旧写法；现行语法把 return unknown 放进 effect{}）**：`... set_spell 闪刀起动-连刀` 换行 `end` 换行 `phase End { chain 闪刀姬-雫空 { effect { select_card [...] 换行 return unknown } } }`。
 **根因**：`phase End` 只是执行锚点，不是“等到结束阶段就一定能连锁”；`end` 之后当前回合不会再给你 `select_idle`，而且 雫空 的检索/触发不在 End 阶段这个 chain 窗口（卡牌契约会给出真正的时点）。写了一个不会出现的连锁窗口 → `step_no_legal_mapping`。
 
 **修正**：删掉错误的 `phase End` 块；按卡牌契约把触发效果写在它实际结算的 chain/effect 里（或让 auto 覆盖），流程在真实时点结束。
@@ -334,9 +373,48 @@ end
 - 尝试 1（sky-12 14:48:53）：`t1-e.flow` + `resume:true, entry="spsummon 闪刀姬-雫空"`；compile ok、suffix 静态 ok；提交时当前 prompt=select_unselect_card → `flow_entry_unmapped` → fallback（案例 5）。教训：**entry 要指向能回答当前 prompt 的步骤**，compile ok 不等于可安装。
 - 尝试 2（sky-03 15:04:28）：`t8.flow` 第 15 行 `select_card [闪刀姬=零露] ...` → `text_missing_value`（案例 1）。教训：**卡名含 `=` 先改 card_id 或加引号**，不要重写整份；`activate`/`select_chain names=` 同理会触发。
 
+## 案例 11（r12，2027-01-01）效果结算中断后续写以 `select_card` 开头 → `text_scope_violation`（「没头没尾」）
+**现场（r12 sky-12，session s-20270101-164644-0d35）**：16:47:16 的 flow `phase Draw { chain 绚岚之见神 { effect { option 0 / return unknown } } }` 在见神抽卡后合法未知截断；16:47:51 的 `flow_continue`（结算中断）之后，模型把续写文件写成文件头裸 `select_card`：
+
+<!-- dsl-example: {"expect_error": "text_scope_violation"} -->
+```flow-bad
+# ygo-flow-text/3.0
+select_card [34433770] count=1
+activate 63166095
+effect { select_card [9726840] count=1 zone=deck }
+end
+```
+
+当时旧语法以 allow_short 续写放行、dryrun 也能过（16:51:41 `flow_started` source=llm_continue），但观战看到的就是「没头没尾」：文件里没有外层动作/结算作用域。r12 同型还有 sky-03 的 `t1_cont3.flow`（llm_replan@select_card）。
+
+**根因**：`select_card` 是结算提示步骤，只能在触发它的动作的 `effect {}`/`cost {}` 内；旧 allow_short 短续写允许了「只有提示步骤」的顶层文件，把中断动作的结算上下文丢掉了。用户 2027-01-01 裁定：结算提示步骤不允许顶层裸写；中断续写必须保骨架（文件内 `resume`）或走动态 entry；`return unknown` 也只能写在产生未知的 `effect {}` 内。
+
+**修法（任选其一）**：
+1. 文件内 resume 保骨架——把上一段外层动作原样写回，在 `effect {}` 当前退出点放裸 `resume`，再写续写步骤（前缀是已执行上下文，**不要**把上一段的 `return unknown` 写进前缀，它在 resume 之前会终止解析）：
+
+<!-- dsl-example: {"allow_short": true} -->
+```flow
+# ygo-flow-text/3.0
+phase Draw {
+  chain 20508881 {                       # 绚岚之见神（骨架：与上一段尾部 action 链一致）
+    effect {
+      option 0
+      resume
+      select_card [34433770] count=1     # 续写：回答当前 select_card prompt
+      activate 63166095
+      effect { select_card [9726840] count=1 zone=deck }
+      end
+    }
+  }
+}
+```
+
+2. 不改正文：对同一模板/库 ref 提交 `resume:true` + `entry`（entry 指向能回答当前 prompt 的步骤；见 resume 册 §3）。
+3. 若当前焦点不在中断的动作内（已回到 select_idle 等自由决策点）：写一份新的完整动作计划，不要写「只有提示步骤」的文件。
+
 ## 规范级高频错误（不一定来自 r9–r11，但同一类）
 ### `chain 灰流丽 { option 0 }` → `chain_unsupported_stmt`
-chain 块只允许 `cost {}`/`effect {}`/嵌套 `chain`/`pass`/`place`/`return unknown`/`resume`；提示步骤包进 `effect {}`。
+chain 块只允许 `cost {}`/`effect {}`/嵌套 `chain`/`pass`/`place`/`resume`；提示步骤与 `return unknown` 都写进 `effect {}`（return unknown 作最后一行）。
 
 <!-- dsl-example: {"expect_error": "chain_unsupported_stmt"} -->
 ```flow-bad
@@ -355,6 +433,23 @@ end
 resume {
   select_card card_id=9726840 count=1
 }
+```
+
+### `auto { ... }` 写在步骤之后 → `text_auto_block_not_leading`（r12 sky-03）
+`auto` 是文件前导的机械默认声明，不是步骤；写在任何执行语句之后（或嵌套块内）会报带行号的 `text_auto_block_not_leading`（旧解析器曾误报 `text_bad_json_value`）。把 `auto { ... }` 移到文件最前面即可。
+
+<!-- dsl-example: {"expect_error": "text_auto_block_not_leading"} -->
+```flow-bad
+activate 63166095
+auto { select_card count=min }
+```
+
+<!-- dsl-example: {} -->
+```flow
+auto { select_card count=min }
+activate 63166095
+effect { select_card [9726840] count=1 zone=deck }
+end
 ```
 
 ## 修错的固定顺序

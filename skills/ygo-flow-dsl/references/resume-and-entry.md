@@ -15,10 +15,10 @@
 **库 flow 是纯计划模板，正文不写 `resume`**（保存/P6 promote 前会剥离 resume 元数据）。不要往库模板正文里塞 resume。
 
 ## 2. 文件内裸 `resume`（原位续写）
-语法：`resume` 是**裸关键字**，不带 `{}`（`resume { ... }` 报 `text_syntax`）。全文件最多一个；可写在最外层语句序列、动作头的 follow/chain 块、phase 块内；不能写在 `if/while/branch/scope/opp` 块内（`resume_not_in_action_scope`）。
+语法：`resume` 是**裸关键字**，不带 `{}`（`resume { ... }` 报 `text_syntax`）。全文件最多一个；可写在最外层语句序列、动作头的 follow/chain/effect 块、phase 块内；不能写在 `if/while/branch/scope/opp` 块内（`resume_not_in_action_scope`）。**效果结算中断时 resume 必须放在 effect{} 的退出点**（`activate X` 换行 `effect { resume 换行 select_card ... }`；chain 同理），最外层 resume 之后只能接动作/assert 等顶层语句，不能直接接 `select_card` 等结算提示步骤（否则 `text_scope_violation`）。
 
-- `resume` **之前** = 已执行上下文/骨架：不编译、不重放。动作头（`activate/chain/summon/...`）的 op+卡名/card_id 组成 skeleton，必须与上一段 flow 的**尾部嵌套 action 链**一致（`resume_skeleton_mismatch`）；上一段必须处于合法未知截断（`resume_skeleton_not_cut`）；没有上一段上下文（`resume_skeleton_no_previous`）。
-- `resume` **之后** = 可执行续写，按结算时序展平：① 退出点所在块的剩余；② 逐层出块后外层块的后续（例如外层 `effect`）；③ 最外层新步骤。
+- `resume` **之前** = 已执行上下文/骨架：不编译、不重放。动作头（`activate/chain/summon/...`）的 op+卡名/card_id 组成 skeleton，必须与上一段 flow 的**尾部嵌套 action 链**一致（`resume_skeleton_mismatch`，卡指称形式也要一致：上一段用 card_id 就用 `id:<n>`/裸整数）；上一段必须处于合法未知截断（`resolution_cut`），或当前仍有在飞行动的中断重规划（`active_interrupt`，同一动作仍在结算时重规划）；都没有则 `resume_skeleton_not_cut`；没有上一段上下文（`resume_skeleton_no_previous`）。
+- `resume` **之后** = 可执行续写，按结算时序展平：① 退出点所在块的剩余；② 逐层出块后外层块的后续（例如外层 `effect`）；③ 最外层新步骤。续写步骤仍受作用域约束：结算提示步骤（select_card/effect_yes/option/position/place/announce）必须留在 effect{}/cost{} 内，所以 effect 内中断的 resume 也必须在 effect{} 内。
 - 首步必须回答当前 prompt（与提交的 choice 一致；flow-required 终稿 choice 可由入口推导）；整段续写由真实 dryrun 从当前快照逐步校验（错位带源码 1-based 行号）。
 
 ### 2.1 三层原位续写（语法示例）
@@ -30,10 +30,12 @@
 activate 63166095                        # 闪刀起动-交闪
 chain 9726840 {                          # 闪刀起动-连刀
   chain 26077387 {                       # 闪刀姬-零衣（续写示意层）
-    resume
-    # ① 退出点所在块的剩余步骤（按新信息重写）
-    select_card card_id=8491308 count=1 zone=extra index=0   # 闪刀姬-飒天
-    place 0
+    effect {
+      resume
+      # ① 退出点所在块的剩余步骤（按新信息重写）
+      select_card card_id=8491308 count=1 zone=extra index=0   # 闪刀姬-飒天
+      place 0
+    }
   }
   effect {
     # ② 外层块（连刀）原位重写；可按新信息 if 分叉
@@ -57,9 +59,11 @@ summon 37351133                          # 闪刀姬-露世
 activate 26077387                        # 闪刀姬-零衣
 chain 9726840 {                          # 闪刀起动-连刀
   chain 20508881 {                       # 绚岚之见神
-    resume
-    # ① 见神剩余：抽到的卡已可见，选 1 张速攻魔法丢弃
-    select_card card_id=98829635 count=1 zone=hand   # 禁忌的圣冠
+    effect {
+      resume
+      # ① 见神剩余：抽到的卡已可见，选 1 张速攻魔法丢弃
+      select_card card_id=98829635 count=1 zone=hand   # 禁忌的圣冠
+    }
   }
   effect {
     # ② 连刀：送墓场上 1 张卡，再从额外卡组特召
@@ -77,6 +81,38 @@ effect {
   }
 }
 ```
+
+### 2.3 效果结算中断后的续写（用户 2027-01-01 裁定：必须保骨架）
+
+上一段在 `effect{}` 里合法未知截断（`return unknown` 写在产生未知的 effect 内）后，`flow_continue` 在下一个结算提示（如 `select_card`）给续写机会。**续写文件必须保留外层动作骨架，把裸 `resume` 放在 effect{} 的退出点**：
+
+<!-- dsl-example: {"allow_short": true} -->
+```flow
+# ygo-flow-text/3.0  # 续写文件：外层骨架原样保留，resume 在 effect{} 退出点
+phase Draw {
+  chain 20508881 {                       # 绚岚之见神
+    effect {
+      option 0
+      resume
+      select_card card_id=98829635 count=1 zone=hand   # 选丢弃的速攻魔法（新信息已可见）
+    }
+  }
+}
+```
+
+- 上一段是顶层动作时去掉 `phase` 行；chain/嵌套 chain 同理：resume 所在层的动作头（activate/chain/summon）原样写回，前面已执行的步骤可省略。骨架必须与上一段尾部 action 链一致（op+卡指称；上一段用 card_id 就写整数/id:n）。
+- 续写步骤还可继续写后层 effect 的结算；若续写里再次截断，`return unknown` 写进那一层的 effect{} 最后一行。
+- 或者不改正文：对同一模板/库 ref 提交 `resume:true` + `entry`（见 §3）；效果结算中需要重写步骤时先 `from_library` 复制副本再改。
+
+**反例（旧写法，现在报 `text_scope_violation`）**：
+
+<!-- dsl-example: {} -->
+```flow-bad
+# ygo-flow-text/3.0
+select_card card_id=98829635 count=1
+```
+
+文件头直接 `select_card` = 没头没尾：结算提示步骤不在任何动作的 effect{}/cost{} 内，解析器不知道它在哪个动作结算里。不要把旧续写改写成「新计划」——把外层动作写回来并在 effect{} 退出点放 resume（如上），或用动态 entry。
 
 ## 3. 动态 entry（提交层；不改文件语法）
 最终 JSON（或 `flow_tool compile/dryrun/install` 同名参数）给：
@@ -172,7 +208,8 @@ end
 | `text_syntax`，片段 `resume {` | 3.0 的 resume 是裸关键字 | 删除花括号；全文件最多一个 |
 | `resume_not_in_action_scope` | resume 写在 if/while/branch/scope/opp 内 | 挪到最外层/动作/phase 块 |
 | `resume_skeleton_mismatch` | 前缀动作头链与上一段尾部不一致 | 对齐上一段尾部 action 链（op+card_id/名称一致），或改用动态 entry/重新规划 |
-| `resume_skeleton_not_cut` | 上一段不是合法未知截断 | 只有 `resolution_cut` 后才能续写；否则写新计划 |
+| `resume_skeleton_not_cut` | 上一段不是合法未知截断，当前也没有仍在中途结算的中断 flow | 只有 `resolution_cut` 或正在结算的中断（`active_interrupt`）才能保骨架续写；否则写新计划 |
+| `text_scope_violation`（文件头裸 `select_card` / 顶层 `return unknown`） | 结算提示步骤或 return unknown 不在 effect{}/cost{} 内；旧式无骨架续写 | 续写文件保留外层动作骨架，在 effect{} 退出点写 `resume` 再写续写步骤；或改用动态 `resume:true`+`entry`；`return unknown` 写进产生未知的 effect{} 最后一行 |
 | `entry_at_flow_start` | entry 指向第一步 | 直接整份提交（不带 resume/entry） |
 | `entry_not_found` | 标签与模板写法不一致/op 不对/occurrence 超了 | 用模板同样形式（`id:<n>` vs 卡名），或 `path:steps[i]` |
 | `entry_required` / `entry_without_resume` | 参数配对错 | `resume:true` 必须带 entry；entry 必须配 `resume:true` |

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # syntax-core — ygo-flow-text/3.0 完整语法与错误码
 
-> 本册是 `ygo-flow-dsl` 的语法分册（load_skill id `ygo-flow-dsl-syntax`）。主册见 `skills/ygo-flow-dsl/SKILL.md`。实现权威：`ygo_flow/flow_text.py`（解析/错误码）、`ygo_flow/flow.py`（校验/执行）、`ygo_flow/flow_compile.py`；设计契约：`docs/flow-text-3.0.md`。所有 `flow` 代码块均由 `the maintainers example verifier` 用真实 cards.cdb 离线 compile 验证。
+> 本册是 `ygo-flow-dsl` 的语法分册（load_skill id `ygo-flow-dsl-syntax`）。主册见 `skills/ygo-flow-dsl/SKILL.md`。实现权威：`ygo_flow/flow_text.py`（解析/错误码）、`ygo_flow/flow.py`（校验/执行）、`ygo_flow/flow_compile.py`；设计契约：`docs/flow-text-3.0.md`、`docs/flow-text-3.0.md`。所有 `flow` 代码块均由 `the maintainers example verifier` 用真实 cards.cdb 离线 compile 验证。
 
 ## 1. 文件形态
 - `.flow` 文件是 **ygo-flow-text/3.0 裸正文**：开头直接是执行语句；可用首行 `# ygo-flow-text/3.0`（手写可省，解析器自动识别）。
@@ -11,9 +11,9 @@
 - 3.0 **已移除**（写了带行号报错）：顶层 `schema/id/deck/description/when/require`、`steps { }` 包裹、`repeat`、`note=`、`resume { }`、2.0 文本。循环用 `while <cond> max_iters=N`；旧 JSON 步骤确实需要时用 `raw {...}` 逃生口。
 
 ## 2. 词法（最常见错误来源）
-- **裸词**不能含空白或 `# " [ ] { } ( ) = , ; :`。含其中任一字符的字符串/卡名必须用 JSON 双引号字符串：`activate "闪刀姬=零露"`、`select_card ["闪刀姬=零露"]`。`true/false/null` 与数字外观的值也要加引号才是字符串。
+- **裸词**不能含空白或 `# " [ ] { } ( ) = , ; :`。含其中任一字符的字符串/卡名必须用 JSON 双引号字符串：`activate "闪刀姬=零露"`、`select_card "闪刀姬=零露"`、`select_card ["闪刀姬=零露"]`。`true/false/null` 与数字外观的值也要加引号才是字符串。
 - 字符串 = JSON 双引号或裸词；整数/布尔/数组/对象照 JSON 式写：`count=1`、`zone=extra`、`names=[A, B]`、`expect=[{"stat":"opponent_lp","cmp":"lt","value":1}]`。
-- 位置参数（每步最多一个）：动作头/`attack`/`announce` 接受卡名（字符串）或整数卡号（裸整数=card_id）；`select_card [names]` 接受数组，元素可以是字符串（卡名）或整数（card_id）并可混写；`option INT`；`position NAME`；`place INT`。**其余一律 `key=value`**。`select_unselect_card` 不是 op（写它会 `unknown_op`），该 prompt 用 `select_card` 回答。
+- 位置参数（每步最多一个）：动作头/`attack`/`announce` 接受卡名（字符串）或整数卡号（裸整数=card_id）；`select_card` 接受数组 `[names]`（元素可以是字符串卡名或整数 card_id，可混写），**2027-01-01 起单卡糖：只选一张卡时可省略列表**，直接 `select_card 灰流丽` / `select_card 76072561`（等价 `select_card [灰流丽]` / `select_card [76072561]`；**多卡仍必须写列表**）；`option INT`；`position NAME`；`place INT`。**其余一律 `key=value`**。`select_unselect_card` 不是 op（写它会 `unknown_op`），该 prompt 用 `select_card` 回答。
 - `key=value` 是唯一普通字段写法；`key: value` 仅在 `auto` 块里等价可用。`=` 两侧不能夹在裸词里（`闪刀姬=零露` 就是被误当成 key=value 才报 `text_missing_value`）。
 - 卡指称有特殊字符/同名歧义时，**优先用数字 `card_id`，不要冒险拼卡名**（见 §3）。
 
@@ -25,11 +25,12 @@
 | 动作头整数位置参数 | `activate/summon/spsummon/set_monster/set_spell/reposition/chain/attack` | `activate 63166095`（闪刀起动-交闪）、`chain 9726840 { ... }`、`summon 26077387`（**无需 `card_id=` 前缀**） |
 | `card_id=数字` | 所有卡引用（含 `select_card`、`chain`、`assert` 谓词） | `select_card card_id=63288573 count=1 zone=extra index=0` |
 | `select_card [names]` | **首选/最简**：整数元素=card_id 匹配，字符串=卡名匹配，可混写 | `select_card [76072561] count=1 zone=extra`、`select_card [76072561, "闪刀姬=零露"] count=1 zone=extra`（names 是**优先顺序 + 用剩余 offer 补足**）。`select_card` 也可继续用 `card_id=数字` 键 |
+| **单卡糖**（2027-01-01） | 凡卡片数组处单卡可省列表：`select_card` 位置参数 / `select_card names=` / `auto.select_card.names` / `auto.select_chain.names` / `when` 的 `*_names_any|all` | `select_card 灰流丽 count=1`、`select_card 76072561 count=1 zone=extra`、`select_card names=灰流丽`、`auto { select_card names=灰流丽; select_chain names=76072561 }`、`if you_hand_names_any 灰流丽 { ... }`；多卡仍必须 `[..]`（见 §3.2） |
 | 动作头卡名 | 可读性备选 | `activate 闪刀起动-交闪`；特殊字符必须加引号 |
 | `select_card [names]`（纯卡名） | 可读性备选 | `select_card ["闪刀姬=零露"] count=1 zone=extra` |
 | `card 卡名` / `name_contains [子串]` | 严格单卡选择器 / 模糊选择 | `select_card card_id=76072561 count=1` / `select_card name_contains [零露] count=1` |
 
-**auto 的 names 同规则**：`auto { select_card names=[...] }` 与 `auto { select_chain names=[...] }` 也接受整数 card_id（整数按 card_id 匹配，可混写）；需要 id 精度时直接写 `auto { select_card names=[76072561] }`。`select_unselect_card` 提示同样由 `select_card` 的 names（含整数）选择目标卡。
+**auto 的 names 同规则**：`auto { select_card names=[...] }` 与 `auto { select_chain names=[...] }` 也接受整数 card_id（整数按 card_id 匹配，可混写）；需要 id 精度时直接写 `auto { select_card names=[76072561] }`。**单卡糖同样适用**：`auto { select_card names=灰流丽 }` / `auto { select_chain names=76072561 }` 等价于带 `[..]` 的写法；多卡仍必须 `[..]`（见 §3.2）。`select_unselect_card` 提示同样由 `select_card` 的 names（含整数）选择目标卡。
 
 **数字卡号从哪来**：① 决策 prompt 的 `决斗状态(JSON)` 中，己方可见卡（`you.hand` / `you.monster_zones` / `you.spell_zones` / `you.graveyard` / `you.extra_deck` / `you.banished` 等）都有 `id` 字段（即密码）；② authoring 提示里的卡牌契约摘要行形如 `【闪刀起动-交闪】63166095 …`（名字 + id）；③ `flow_tool card_info {"card":"卡名"}` 返回 `【卡名】id=...`。看不到的卡（例如卡组里的检索目标）不要凭记忆写卡号；用上面两个来源或先 `card_info` 查，再不行就用卡名（特殊字符加引号）。`auto` 的 `names=`/`auto.select_card.names` 同样可用整数 card_id。决策 prompt 的 observation（手牌/场上/墓地/额外/除外）与 offers 行、可见卡效文本现在都带 `id`。
 
@@ -50,6 +51,52 @@
 - **坑**：卡引用的 `zone=field` = 场上 12；`place` 的 `zone=field` = 场地魔法区 256；`place zone=extra` = 64，不是额外怪兽区（EMZ 是 `place zone=monster column=5|6` 或 `place 序号`）。
 - `index=N`（别名 `offer=N`，0 基，互斥）：在**该步选择器 + 区域 + 文本过滤之后**的候选 offer 顺序里取第 N 个（`attack` 先按 prefer 排序）。`select_card` 用 `index` 时只选 1 张（`count=1` 或 `min=1`）；在 select_unselect_card prompt 上，`index` 是当前 toggle offers（u:/us: 卡）里过滤后的 0 基序号。
 - 未写 zone/index 且命中候选数超过消耗数量：compile/dryrun 出 warning `card_ref_ambiguous`（带行号，不失败），运行期按 offer 顺序取；**同名多张请写 `card_id`/`zone`/`index`**。
+
+### 3.2 单卡糖：凡卡片数组处，单卡可免列表（2027-01-01 用户裁定）
+
+**规则**：在卡片数组位置/字段，单个卡名（str）或整数 card_id（非 bool 的 int）自动展开为单元素数组（等价于 `[该卡]`）；**多卡或候选优先级仍必须写成列表**。糖只在解析层生效：canonical JSON 仍是 `names` 数组，`count/min/max` 校验、`zone/index`、`select_unselect_card` 映射等下游语义不变；`flow_to_text` 序列化一律输出规范列表形式（`parse(flow_to_text(d)) == d`）。
+
+| 位置 | 形态示例 | canonical 结果 |
+| --- | --- | --- |
+| `select_card` 位置参数 | `select_card 灰流丽` / `select_card 76072561` | `{"op":"select_card","names":["灰流丽"]}` / `{"op":"select_card","names":[76072561]}` |
+| `select_card` `names=` 字段 | `select_card names=灰流丽 count=2 zone=extra` | `names: ["灰流丽"]`（count/zone 原样保留） |
+| `auto.select_card.names` | `auto { select_card names=灰流丽 count=min }` | `auto.select_card = {"names":["灰流丽"],"count":"min"}` |
+| `auto.select_chain.names` | `auto { select_chain names=76072561 }` | `auto.select_chain = {"names":[76072561]}` |
+| `when` 条件名数组（8 个 `*_names_any/all`） | `if you_hand_names_any 灰流丽 { ... }` | `when: {"you_hand_names_any":["灰流丽"]}`；条件只接受卡名，单个整数仍报 `text_bad_condition` |
+| `names=[...]` 多卡列表 | `select_card [灰流丽, 增殖的G] count=1` | 原样；**多卡裸词** `select_card 灰流丽 增殖的G` 仍报 `text_bad_positional`（提示写列表） |
+
+**正例**：
+
+<!-- dsl-example: {} -->
+```flow
+# ygo-flow-text/3.0
+auto {
+  select_card names=灰流丽
+  select_chain names=闪刀起动-连刀
+}
+activate 闪刀起动-交闪
+effect {
+  select_card 闪刀起动-连刀 count=1
+  select_card 76072561 count=1 zone=extra
+  if you_hand_names_any 灰流丽 {
+    select_card names=闪刀机-黑寡妇抓锚
+  }
+}
+end
+```
+
+**反例（多卡不带列表仍被拒）**：
+
+<!-- dsl-example: {"expect_error": "text_bad_positional"} -->
+```flow-bad
+# ygo-flow-text/3.0
+activate 9726840
+effect {
+  select_card 灰流丽 增殖的G
+}
+```
+
+**不适用糖的位置（有意排除，不要一刀切）**：`name_contains` / `text_contains`（子串过滤数组，不是卡片选择集，且不接受数字卡号；单卡精确筛选用 `card`/`card_id`）；`announce`（本来就是单卡位置参数，语义是多选项声明而不是选择集）；`phase in` / `prompt_only`（阶段名/prompt 名数组）；`response`/`phase_policy` 的 `cards`、`raw {...}`、`assert expect`、`auto { key: {JSON} }`（raw JSON 一律按 canonical 数组解析，不做语法糖改写）；JSON 文档里 `names` 写成标量仍被 `validate_flow` 拒绝（糖只在 3.0 文本解析层）。
 
 <!-- dsl-example: {} -->
 ```flow
@@ -140,10 +187,13 @@ end
 
 动作头后的块 `cost { }` / `chain 卡名 { }` / `effect { }` 与平级 `place` 属于该动作的 follow。**`activate X {` 是错的**（`{` 会被当成第二个位置参数 → `text_bad_positional`）。
 
+**作用域（2027-01-01 用户裁定）**：动作/chain 的 `cost {}` / `effect {}` 是**结算作用域**；`select_card` / `effect_yes` / `effect_no` / `option` / `position` / `place` / `announce` 这类结算提示步骤（§5）只能写在里面，或这些块内的 if/while/branch；`return unknown` 也只能写在产生未知的 `effect {}`（或 `cost {}`）内最后一行。写在顶层语句序列、phase 块直接层、chain 块直接层（return）、或顶层 if/while/branch 内 → `text_scope_violation`（带 1-based 行号）。`chain`/`chain_pass` 是打开 select_chain 响应窗口的动作、`assert` 是检查点，顶层仍合法。
+
 ## 5. 提示步骤与无 prompt 步骤
 | 步骤 | 回答 prompt | 说明 |
 | --- | --- | --- |
 | `select_card card_id=63288573 count=1 zone=extra index=0` | select_card | 用 `card_id`/`card`/`name_contains`/`names` + `zone`/`index` 选择。`count` 省略=引擎固定数量（通常 1）；多选 `min<max` 才写 `count=min\|max\|N`；写 N 超出 [min,max] → `step_no_legal_mapping` 带行号（不 clamp）。`names` 是优先顺序+补足。 |
+| `select_card 灰流丽 count=1` / `select_card 76072561 count=1 zone=extra` | select_card | **单卡糖（2027-01-01）**：只有一张卡时可省列表，等价 `select_card [灰流丽]` / `select_card [76072561]`；`select_card names=灰流丽` 同理。多卡/候选优先级仍必须列表；带 `count`/`zone`/`index` 的语义与列表写法完全一致。 |
 | `select_card ["闪刀姬=零露"] count=1 zone=extra` | select_card | 卡名备选；特殊字符必须引号；`[76072561]` 整数=card_id。 |
 | `select_card [闪刀姬-燎里] count=1` on prompt `select_unselect_card` | select_unselect_card | **由现有 select_card 一步回答**：运行时按目标卡发 toggle（u:/us:，先取消已选多出的，再选缺的目标）→ 满足 min/max 后自动 finish；选 N 张写 `count=N`（省略=min）。候选不足/目标卡不在 offers/finishable=false 无法完成 → `step_no_legal_mapping`（不伪造 finish）。 |
 | `select_card count=0` on prompt `select_unselect_card` | select_unselect_card | 空选择：当前 offers 有 cancel 就发 cancel，否则有 finish 就发 finish；两者都无则映射失败。 |
@@ -152,7 +202,7 @@ end
 | `position face_up_attack` | select_position | 取值：`face_up_attack` / `face_up_defense` / `face_down_attack` / `face_down_defense`。 |
 | `place` / `place 0` / `place zone=spell column=2` | select_place / select_disfield | 0 基 offer 序号或 zone/location+column/sequence+player 过滤；`places=[...]` 多选。省略=默认决策链（经验默认 > 机械首个合法）。`zone=extra` 不能落位，EMZ 用 `zone=monster column=5\|6`。 |
 | `assert label="..." expect=[...]` | 无 prompt | 断言检查点；详见 control-flow 册。 |
-| `return unknown` | 无 prompt | 只能作最后一条可执行语句；只有行动中实际引入未知信息才允许截断。 |
+| `return unknown` | 无 prompt | 只能写在产生未知的行动 `effect {}`（或 `cost {}`）内、作最后一条可执行语句；顶层/phase 直接层/chain 直接层/动作头外报 `text_scope_violation`。只有行动中实际引入未知信息才允许截断。 |
 
 ## 6. `auto { }`（机械应答声明）
 `auto` 是可选的文件前导块，只声明机械提示的默认应答，**不是安装条件**，也不替代逐行动结算检查。每行必须 `key=value`（或 `key: JSON`），不能裸写值。键只能是 prompt 名：
@@ -177,6 +227,7 @@ effect {
 end
 ```
 
+- `name` 数组位置的单卡糖同样适用于 `auto`：`auto { select_card names=灰流丽 }` / `auto { select_chain names=76072561 }` 等价于 `names=[灰流丽]` / `names=[76072561]`；多卡仍必须 `[..]`。
 - `select_position face_up_attack`（auto 内）→ `text_syntax`；正确是 `select_position position=face_up_attack`。
 - `select_effect_yn no`（auto 内）→ `text_syntax`；正确 `select_effect_yn no=true` / `yes=true`，或 `select_yesno yes=true`。
 - 显式 `auto` 映射是**断言**：映射不上就失败，不会回退到强制默认；唯一 option / 只有 yes 的提示会自动结算（`forced_unique`），可以不写步骤，但不要用 `auto` 乱写错误答案。
@@ -196,7 +247,7 @@ end
 | 错误码 | 含义 / 常见修法 |
 | --- | --- |
 | `text_missing_value` | `key=` 后缺值，或裸词里出现 `=`（`闪刀姬=零露`）。新诊断消息直接提示：字符串/卡名含 = 等特殊字符请加双引号，或改用 `card_id <数字>`（如 `select_card [76072561]`）；或给卡名加双引号。 |
-| `text_bad_positional` | 位置参数个数/类型不对、裸值里带 `=`，或动作头后写了 `{`。新诊断会提示：`activate 卡名 {` 应换行写 `effect { ... }`；`activate 闪刀姬=零露` 要加引号或写整数 card_id。检查：`activate X` 换行 `effect {`；`select_card [names]` 位置参数必须是数组；`option 0`/`position X`/`place 0` 才吃位置参数。 |
+| `text_bad_positional` | 位置参数个数/类型不对、裸值里带 `=`，或动作头后写了 `{`。新诊断会提示：`activate 卡名 {` 应换行写 `effect { ... }`；`activate 闪刀姬=零露` 要加引号或写整数 card_id。`select_card` 位置参数接受单卡糖（`select_card 灰流丽` / `select_card 76072561`）或列表 `[names]`；多卡裸词（`select_card 灰流丽 增殖的G`）仍报本错误并提示写 `[卡A, 卡B]`，布尔/对象也不是合法类型；`option 0`/`position X`/`place 0` 才吃位置参数。 |
 | `text_syntax` | 语句结构/符号错（如 auto 内裸值、缺 `{`、`resume {`、`return` 不是 `unknown`）。按行号看片段。 |
 | `text_trailing` | 语句结束后还有多余内容（常见是同一行写了两条语句或卡名拆分）。换行/加引号。 |
 | `text_unbalanced` | 缺 `}`。只有括号真的不配对才是它；chain 内裸提示步骤是 `chain_unsupported_stmt`。 |
@@ -205,7 +256,8 @@ end
 | `text_legacy_directive_in_bare` | 3.0 裸正文里写了 `schema/id/deck/when/require` 等声明；删掉。 |
 | `text_removed_op` / `text_removed_field` | `repeat` / `note=` 已移除；用 `while ... max_iters=N` / `#` 注释。 |
 | `text_unsupported_version` | 文本版本注释是 2.0 等旧版；改成 3.0 或删除注释行。 |
-| `chain_unsupported_stmt` | chain 块级写了提示步骤（`option`/`select_card`/`effect_yes`/`position` 等）；包进 `effect {}`；cost 步骤进 `cost {}`。 |
+| `chain_unsupported_stmt` | chain 块级写了提示步骤（`option`/`select_card`/`effect_yes`/`position` 等）；包进 `effect {}`；cost 步骤进 `cost {}`。注意 `return unknown` 在 chain 直接层也不合法（应写进 `effect {}`），报 `text_scope_violation` 而不是本码。 |
+| `text_scope_violation` | 结算提示步骤（select_card/effect_yes/effect_no/option/position/place/announce）或 `return unknown` 没有外层结算作用域：文件头裸 `select_card`、顶层/phase/chain 直接层 `return unknown`、顶层 if 里的 `select_card`。修法：包进触发它的动作 `effect {}`/`cost {}`（或块内控制流）；中断续写保留外层动作骨架并在 effect{} 退出点写裸 `resume`（`activate X` 换行 `effect { resume 换行 select_card ... }`），或走动态 entry；`return unknown` 写进产生未知的 effect{} 最后一行。 |
 | `chain_stmt_out_of_order` | chain 块内子块顺序不对（`cost` → `chain`/`opp chain` → `pass` → `effect`；平级 `place` 可在其间/之后）。 |
 | `opp_unsupported_stmt` / `opp_stmt_out_of_order` | `opp 动作 { }` 块内只允许 `cost {}`、`chain`/`opp chain`、`effect {}`，顺序同上；且 `opp` 只能加在动作头前。 |
 | `resume_invalid_type` / `resume_marker_conflict` | 提交层 resume 参数类型错 / 文内已有裸 resume 又带 `resume:false` 或 `entry`。见 resume 册冲突矩阵。 |
@@ -219,14 +271,14 @@ end
 | `field_not_allowed` / `invalid_value` / `required` / `type_error` | 字段不在该 op 白名单、值不在枚举、缺必填、类型不对。按 message 的字段路径改。 |
 | `deck_mismatch` | JSON/旧文档 `deck` 与当前 session deck 不同；文本文件由编译器填 deck，不写声明即可。 |
 | `single_step_flow` | 整份 flow 没有任何已承诺动作 op（activate/summon/spsummon/set_monster/set_spell/reposition/battle/attack/mp2/end_battle/end）。加一个完整动作；未知截断续写例外需真实引擎证明。 |
-| `resolution_incomplete` | 静态缺 follow/auto 覆盖，或真实 dryrun 逐行动停在结算提示且未引入未知。把该行动的结算步骤补进 `effect { ... }`/后续；不要只写 `resolution_fallback`。 |
+| `resolution_incomplete` | 静态缺 follow/auto 覆盖，或真实 dryrun 逐行动停在结算提示且未引入未知。把该行动的结算步骤补进 `effect { ... }`/后续；不要只写 `resolution_fallback`。`select_unselect_card` 停在结算提示且下一步不是 `select_card` 时也报此码（不再说 not modeled）：在「当前动作」的 effect{} 内补 `select_card [目标卡...] count=N`（合并回答，不新增 op）。 |
+| `text_auto_block_not_leading` | `auto { ... }` 只能写在文件前导（第一条执行语句之前）；写在步骤之后/嵌套块内会报此码（不是嵌入 JSON 错误）。把 auto 块移到最前面。 |
 | `step_no_legal_mapping` | 该步在当前 prompt/offers 下没有合法映射：卡片不在该区域、名字/卡号不对、`zone`/`index` 过滤掉全部、连锁卡不在链窗口、`place` 位置不合法。按真实 offers/observation 改；先 dryrun 看停在哪个 prompt。 |
-| `prompt_mismatch` | 下一步期望的 prompt 与当前不符（经典：action 已结算完，下一顶层步骤却还是 `select_card`；把该步骤移进上一动作的 `effect {}` 或删除）。 |
+| `prompt_mismatch` | 下一步 op 能回答的 prompt 与当前 prompt 不符。消息形如 `next step is select_card (answers select_card/select_unselect_card prompts), current prompt is select_idle`——括号里是该 op 能回答的 **prompt 名**（select_unselect_card 仍由 select_card 步骤回答，不是可写 op 名），不是可写的 op 列表。经典原因：动作已结算完，下一步却还是 `select_card`（把该步移进上一动作的 `effect {}` 或删除；现在顶层裸写会先报 `text_scope_violation`）。 |
 | `flow_after_end` | `end`/`end_battle` 后还有不可能执行到的步骤；删掉或用正确的阶段/行动顺序。 |
 | `phase_prompt_mismatch` / `phase_anchor_not_matched` / `phase_anchor_conditional`(warning) | 攻击前缺 `battle` 等阶段顺序错 / phase 锚未命中当前 prompt 或阶段决策面 / phase 块按条件保守处理。补阶段动作、把 phase 块放对顶层顺序、遵守 phase 语义（见 control 册）。 |
 | `monster_zone_full` / `tribute_unpayable` | 静态资源推演判断格子/祭品不够；调整行动顺序或先解场。 |
 | `opponent_not_at_scope_start` | `opponent` 必须是 scope 首步；`opp X` 块文本已保证，手写 JSON/raw 时注意。 |
-| `gift_guard_blocked` | 该 activate 会被运行期 guard（如 burn 对局的成金）移除；改线/换卡。 |
 | `assert_failed` | 断言确定不成立（或运行期未知按不成立）；按期望/实际改计划或改前提，别删断言掩盖。 |
 | `unsupported_prompt` | 引擎停在 DSL 不建模的 prompt（如 `select_tribute`/`sort_card`/`select_sum` 等；`select_unselect_card` 已建模）；flow 无法回答，提前避免触发它的效果/连锁。 |
 
@@ -240,6 +292,8 @@ end
 - 顶部没有声明、没有 `steps { }`；每条语句一行，块配对。
 - 动作头后有 `effect {` / `cost {` / `chain 卡名 {`，不是 `activate X {`。
 - 卡名相关字符串：优先 `card_id`；用卡名时特殊字符加双引号。
-- 每个 `activate/summon/spsummon` 都写到结算完成（或实际引入未知后 `return unknown`）。
+- 每个 `activate/summon/spsummon` 都写到结算完成（或实际引入未知后在产生未知的行动 `effect {}` 内最后一行写 `return unknown`）。
+- 结算提示步骤（select_card/effect_yes/effect_no/option/position/place/announce）都在动作/chain 的 `cost {}`/`effect {}` 内（含块内 if/while/branch），没有裸写顶层/phase 直接层；`return unknown` 同样在 effect{}/cost{} 内最后一行。
 - 提示步骤是 op 名（`effect_yes`/`option`/`position`），不是 prompt 名；auto 里才是 prompt 名。
+- 单卡糖：`select_card 灰流丽` / `select_card 76072561` / `names=灰流丽` / `auto` 的 `names=单卡` / `when` 名字条件单卡都可省列表；**多卡仍必须 `[..]`**（canonical/输出一律列表）。
 - 同名多张有 `card_id` 或 `zone`/`index`。
