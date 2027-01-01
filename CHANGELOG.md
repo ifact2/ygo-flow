@@ -2,6 +2,15 @@
 
 本仓库的变更记录。仓库处于**高频开发状态**：main 直推、无版本化发布、无稳定性保证；API/DSL 可能随时变化。
 
+## 2027-01-01 — 卡牌契约提取器工具开源（数据不公开）
+
+- 新增 `tools/card_contract_extractor/build_card_contracts.py`（MIT 工具代码）：从使用者自备的 YGOPro 数据目录（`cards.cdb` + `script/c<id>.lua`）静态抽取 `ygo-card-contract/1` 行为契约；仅标准库、不执行 Lua、不需要决斗引擎。BYO-scripts：仓库不带脚本、卡库、卡文或生成数据。
+- 输出：`<out>/contracts/<id>.json` + `<out>/index.json`；默认 `<cwd>/card_contracts/` 已加入 `.gitignore`。支持 `--card` / `--deck`（`.ydk` 的 `#main`+`#extra`）/ `--all` / `--calibration` / `--no-index`，可用 `YGOPRO_DIR` 代替 `--ygopro-dir`；缺少输入或选择时报错退出。
+- 公开化改写：移除私有默认路径、私有卡组/卡号示例与自动校准路径；`select_unselect_card`（SelectSameCount / SelectSubGroup）的 `flow_supported`/note 改为 ygo-flow 3.0 的 `select_card` 映射口径（仅静态提示）；修正 SelectSubGroup 的 `filter.raw` 为参数文本字符串；补齐文件句柄关闭。
+- 未公开：卡牌契约 JSON 数据、卡文、Lua 脚本、`cards.cdb`、校准脚本与校准数据、真实卡实例。
+- 新增公开文档 `docs/card-contract-extractor.md`（用法、输出 schema、限制、许可与数据边界）；重写 `docs/card-contracts.md`，更新为“工具公开、数据不公开、校准不随附”的现状并纠正 `select_unselect_card` 过时表述；`docs/design-20270101.md` §6 同步工具公开/数据边界；README 新增“契约提取器工具”章节。
+- 新增公开单测 `tests/test_card_contract_extractor.py`（19 tests；临时目录合成 `cards.cdb` + 合成 Lua，无真实卡数据）；公开套件 `python -m unittest discover -s tests -q` → 48 tests OK。
+
 ## 2027-01-01 — 同步 3.0 文本 DSL 与编译器/校验器代码
 
 ### 代码同步（来自 YgoPlayer 主仓）

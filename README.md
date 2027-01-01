@@ -4,12 +4,12 @@
 > This repository is under active development. Changes are pushed directly to `main`; breaking changes may land at any time. There are no stability guarantees and no versioned releases yet. The Python API and the `ygo-flow-text/3.0` DSL syntax may change without notice — do not depend on it in production. Versioning will be introduced once the design stabilises.
 > **本仓库处于高频开发阶段**：所有修改直接推到 `main`，可能随时出现破坏性变更；**没有稳定性保证，也还没有版本化发布**，API / DSL 语法可能随时变化，不建议用于生产依赖；稳定后再引入版本管理。
 
-> **代码状态（2027-01-01 同步）**：`ygo_flow/` 已同步 YgoPlayer 主仓的 3.0 文本 DSL、canonical 校验/执行器、编译器（`flow_compile`）、行号定位、静态检查、flow work/library/review 工具与 dryrun HTTP 客户端。私有 L3 控制器（manager / pilot / 默认决策链 / 经验脚本 / P6 复盘）和卡牌契约数据不在本仓库。
-> 文档描述的设计仍比本仓库代码更宽（真实引擎推演在独立的 `ygo-flow-dryrun` 仓库；卡牌契约库与完整控制器为私有）。
+> **代码状态（2027-01-01 同步）**：`ygo_flow/` 已同步 YgoPlayer 主仓的 3.0 文本 DSL、canonical 校验/执行器、编译器（`flow_compile`）、行号定位、静态检查、flow work/library/review 工具与 dryrun HTTP 客户端；`tools/card_contract_extractor/` 提供卡牌契约静态提取器（BYO-scripts，只含工具代码，不含卡牌数据或生成契约）。私有 L3 控制器（manager / pilot / 默认决策链 / 经验脚本 / P6 复盘）、卡牌契约数据与校准不在本仓库。
+> 文档描述的设计仍比本仓库代码更宽（真实引擎推演在独立的 `ygo-flow-dryrun` 仓库；卡牌契约库的运行时集成与校准为私有）。
 
 > **非官方项目。** 与 Konami 无关联，未获其认可或赞助。“Yu-Gi-Oh!”是 Konami Digital Entertainment 的商标。本仓库不包含任何卡牌数据库、Lua 脚本、卡文、卡图、禁限表或其他游戏素材；示例 flow 中的卡名只是提名性引用，卡数据由使用者自备。
 
-**English brief.** This repository is the MIT-licensed L1 plan layer: a bare-body `ygo-flow-text/3.0` DSL, the canonical `ygo-flow/1` validator/executor, a static semantic checker, source-line error localization, and flow sandbox/library helpers. The L2 real-OCGCore snapshot dry-runner lives in `ygo-flow-dryrun` (AGPL-3.0-or-later). The L3 controller, default decision chain, experience scripts, P6 review and card-contract data remain private. The code is being synced from the private YgoPlayer workspace; expect active changes on `main`.
+**English brief.** This repository is the MIT-licensed L1 plan layer: a bare-body `ygo-flow-text/3.0` DSL, the canonical `ygo-flow/1` validator/executor, a static semantic checker, source-line error localization, flow sandbox/library helpers, and a standalone card-contract extractor tool (`tools/card_contract_extractor/`; bring your own YGOPro `cards.cdb`/Lua; no card data, scripts or generated contracts are shipped). The L2 real-OCGCore snapshot dry-runner lives in `ygo-flow-dryrun` (AGPL-3.0-or-later). The L3 controller, default decision chain, experience scripts, P6 review, card-contract data and calibration remain private. The code is being synced from the private YgoPlayer workspace; expect active changes on `main`.
 
 `ygo-flow` 是面向「验证器在环（verifier-in-the-loop）」决斗 agent 的**计划 DSL + 校验层**：LLM 不再逐步回答每个机械提示（“选哪张连锁”“选哪张卡”“是/否”“哪个选项”），而是写一份 **flow** —— 一段可检查、可推演、可中断回退的多步计划。引擎只按真实合法 offers 裁决；计划映射不上就中断，交回 LLM 重规划或续写。
 
@@ -17,7 +17,7 @@
 
 - **L1 ygo-flow（本仓库，MIT）**：flow 的书写/表示（3.0 文本 DSL 与 canonical `ygo-flow/1` JSON）、静态校验、行号定位、中断语义。
 - **L2 ygo-flow-dryrun（另一仓库，AGPL-3.0-or-later）**：把真实对局中局快照恢复进新的 OCGCore WASM 实例，用**真实引擎**逐步推演 flow；有快照时 `compile` 的结果就是“证明”。
-- **L3 控制器（私有 YgoPlayer 主仓，不在本仓库）**：flow 文件工具、提交/安装/中断/replan/续写、经验脚本、P6 复盘、卡牌契约库、快照抓取与运行期默认决策链。
+- **L3 控制器（私有 YgoPlayer 主仓，不在本仓库）**：flow 文件工具、提交/安装/中断/replan/续写、经验脚本、P6 复盘、卡牌契约库的运行时集成与校准、快照抓取与运行期默认决策链。
 
 ## 文档索引（2027-01-01）
 
@@ -25,7 +25,8 @@
 | --- | --- |
 | [docs/design-20270101.md](docs/design-20270101.md) | 2027-01-01 总体设计与数据流（compile=证明、同源、默认链、生命周期、RFC 愿景） |
 | [docs/flow-text-3.0.md](docs/flow-text-3.0.md) | `ygo-flow-text/3.0` 文本 DSL 规范摘要（裸正文、chain/opp/phase/resume、省略族、错误码） |
-| [docs/card-contracts.md](docs/card-contracts.md) | 卡牌行为契约库（172 卡，Lua 静态提取 + 真实推演校准，三层注入） |
+| [docs/card-contracts.md](docs/card-contracts.md) | 卡牌行为契约（`ygo-card-contract/1` 结构、工具公开/数据不公开、校准不随附、数据边界） |
+| [docs/card-contract-extractor.md](docs/card-contract-extractor.md) | 卡牌契约静态提取器工具（BYO-scripts：自备 `cards.cdb`/Lua 本地生成；用法、输出 schema、限制与数据边界） |
 | [CHANGELOG.md](CHANGELOG.md) | 本仓库文档/骨架变更记录 |
 | [docs/dsl.md](docs/dsl.md) | **2026-12-27 历史** `ygo-flow/1` JSON 字段参考；现行 3.0 文本语义见 `docs/flow-text-3.0.md` 与 `skills/ygo-flow-dsl/` |
 | [docs/performance.md](docs/performance.md) + [docs/performance-data.json](docs/performance-data.json) | 2026-12-27 的 LLM 决策耗时实测与推导数据 |
@@ -71,11 +72,16 @@ L2 sidecar 接收真实对局中局快照（完整 WASM 线性内存；srvpro2 �
 - **同源**：compile/dryrun 纳入了运行期有效的 session/flow 级 `response_plan` / `phase_plan`、obs 的 `chain_owners` 守卫等；flow 的默认点由同一默认决策链回答（不再有 deck auto 注入——flow 只由 Agent 显式提交或经验脚本 `flow_install` 安装）。
 - **flow-only decisions**：凡进 LLM 的决策都用 flow 表达（含对方回合 `opponent_response`）；显式 `chain`/`chain_pass` 在运行期与 dryrun 的所有我方 `select_chain` 窗口生效（含对方回合）；pass 下沉到确定性层。
 
-### 4. 卡牌行为契约库（172 卡）
+### 4. 卡牌行为契约与提取器工具（工具公开；数据不公开）
 
-私有主仓的卡牌契约模块（**不在本仓库**）给出每张卡“有哪些可选时点/内容、cost 要不要写/选、effect 里会问哪些 select、候选是什么”：`contracts/<id>.json` + `index.json` + `calibration/<Deck>.json`，schema `ygo-card-contract/1`。来源是 **Lua 静态提取** + **真实推演校准**（抽取/校准脚本在私有主仓，用本地真实 dryrun sidecar + 真实快照）；当前覆盖六套卡组 main+extra 并集 **172 张**（SkyStriker 2026 的 33 张：校准 verified 12 / corrected 1 / static_only 20）。
+`tools/card_contract_extractor/build_card_contracts.py` 是本仓库的独立工具：读取**使用者自备**的 YGOPro 数据目录（`cards.cdb` + `script/c<id>.lua`），静态抽取每张卡的 `ygo-card-contract/1` 行为契约（有哪些时点、cost 要不要写/要选什么、effect 里会问哪些 select、候选过滤、连锁速度等）。仅用标准库；不执行 Lua、不联网、不需要决斗引擎。**契约是辅助，不是权威**：真实 OCGCORE（`ygo-flow-dryrun`）仍是事实层。
 
-三层注入：① `flow_tool card_info` 按需查；② phase_plan / 中断重规划 / 续写 authoring 提示自动附当前卡组核心卡摘要（预算默认 2600 tokens）；③ `prompt_mismatch` / `step_no_legal_mapping` / `resolution_incomplete` / `unsupported_prompt` 反馈追加 `card_attribution` 归因。**契约是辅助不是权威**：真实 OCGCORE 仍是事实层；归因只追加文本，不改判定。详见 [docs/card-contracts.md](docs/card-contracts.md)。
+- **BYO-scripts**：本仓库只含工具代码，不含任何 Lua 脚本、`cards.cdb`、卡文、卡图、禁限表或生成的契约数据；契约在你本地生成，生成结果（`contracts/<id>.json`、`index.json`）含派生卡文/卡名/脚本片段，请只留本地、不要再分发。默认输出目录 `./card_contracts/` 已 gitignore。
+- **用法**：`python tools/card_contract_extractor/build_card_contracts.py --ygopro-dir /path/to/ygopro --card 12345678 --out local-contracts`（`12345678` 为占位卡号）；另支持 `--deck NAME --decks-dir DIR`（`.ydk` 的 `#main`/`#extra`）、`--all`、`--calibration FILE`、`--no-index`；没有 `--ygopro-dir` 时读环境变量 `YGOPRO_DIR`。
+- **输出**：`contracts/<id>.json`（schema `ygo-card-contract/1`：`card`/`source`/`extractor`/`extraction`/`chain`/`timings`/`cost`/`prompts`/`summary`/`calibration`）与 `index.json`（`ygo-card-contract-index/1`，增量合并）。`extraction.status` 为 `complete` / `partial` / `unknown`：`complete` 只表示静态解析没有缺口，不代表已验证；解析不了不猜。完整字段与限制见 [docs/card-contract-extractor.md](docs/card-contract-extractor.md)。
+- **校准不在本仓库**：真实引擎对照需要捕获对局快照并驱动 [ygo-flow-dryrun](https://github.com/ifact2/ygo-flow-dryrun) sidecar，本仓库不提供校准脚本、场景或数据；工具只支持用 `--calibration FILE` 合并使用者自己的校准 JSON。
+- **`select_unselect_card`**：引擎对 `aux.SelectSameCount` / `SelectSubGroup` 发出的 `select_unselect_card` 提示，ygo-flow 3.0 用现有 **`select_card` 步骤**回答（运行时按目标卡逐张 toggle→finish）；提取器把它们标为 `flow_supported: true` 并附说明。该字段只是提取器版本的静态提示，以你使用的 ygo-flow 版本与真实引擎为准。
+- **参考控制器集成（不在本仓库）**：按需 `card_info` 查询、在写 flow 的提示里附卡组核心卡摘要、编译/运行期失败时追加契约归因（只读、不改判定）；这些是私有 L3 控制器的设计，本仓库不包含。详见 [docs/card-contracts.md](docs/card-contracts.md)。
 
 ### 5. flow 自进化愿景（RFC，未实现）
 
@@ -96,8 +102,9 @@ L2 sidecar 接收真实对局中局快照（完整 WASM 线性内存；srvpro2 �
 | `ygo_flow/policy.py`、`playbook.py` | flow 条件求值/响应计划辅助（`_ctx`/`_cond`/`offer_name`）与通用配置加载。 |
 | `skills/ygo-flow-dsl/` | 现行 3.0 文本 DSL 书写主册 + 六册 references（语法权威）。`skills/ygo-flow-authoring.md` 保留方法论/历史，顶部有指针。 |
 | `examples/` | 2026-12-27 的示例 flow 与卡号表（作为历史示例保留）。 |
-| `tests/` | 合成卡库的纯单测（不需要真实 `cards.cdb`）。真实快照/引擎测试在主仓与 dryrun 仓库。 |
-| `docs/` | 设计文档、3.0 规范摘要、历史 JSON 参考与性能数据（均不含真实卡数据）。 |
+| `tools/card_contract_extractor/` | 卡牌契约静态提取器（BYO-scripts：自备 `cards.cdb`/Lua 本地生成）与说明；本仓库不含卡牌数据或生成契约。 |
+| `tests/` | 合成卡库的纯单测（不需要真实 `cards.cdb`；含提取器的合成 Lua/cdb fixture 测试）。真实快照/引擎测试在主仓与 dryrun 仓库。 |
+| `docs/` | 设计文档、提取器文档、3.0 规范摘要、历史 JSON 参考与性能数据（均不含真实卡数据）。 |
 
 ### 快速开始
 
@@ -126,6 +133,14 @@ result = flow_check.analyze_flow(doc, observation, card_db=db)
 ```
 
 `observation` 是 JSON 对象：玩家 LP / 手牌 / 怪兽区 / 魔陷区 / 墓地，对手计数与连锁等，形状见 `tests/fixture_db.py::make_obs`。示例 flow 的卡名跟随中文卡库；请自行适配你的 `cards.cdb`。**本仓库不提供任何卡数据、脚本或禁限表。**
+
+卡牌契约提取器（自备 YGOPro 数据目录；生成物只留本地）：
+
+```bash
+python tools/card_contract_extractor/build_card_contracts.py \
+  --ygopro-dir /path/to/ygopro --card 12345678 --out local-contracts
+python -m unittest tests.test_card_contract_extractor -v
+```
 
 ### 静态检查能证明什么、不能证明什么
 
@@ -164,7 +179,7 @@ LLM 并不把大部分时间花在“下一步做什么”的战略上，而是�
 
 我们认为可复用的是流程本身：验证器在环——便宜的静态检查拦截 LLM 写的计划，计划以数据而不是逐决策序列表达，每种失败都降级为警告/交回 LLM，而不是卡死对局。那次评估里 flow 启动 12 次、完成 9 次、中断 3 次；5/5 次续写机会被采用；一次被拒的 replan 在校验反馈后修正成功。
 
-本仓库当前包含已同步的 **L1 DSL 层**（3.0 文本解析、canonical 校验/执行、静态检查、编译器/行号、flow 沙箱/库/复盘辅助、条件/响应计划辅助、skills、合成卡库单测）。它不包含决斗引擎、LLM 客户端/控制器或快照 dryrun sidecar；真实引擎推演在独立仓库 `ygo-flow-dryrun`（AGPL-3.0-or-later）。
+本仓库当前包含已同步的 **L1 DSL 层**（3.0 文本解析、canonical 校验/执行、静态检查、编译器/行号、flow 沙箱/库/复盘辅助、条件/响应计划辅助、skills、合成卡库单测）与卡牌契约静态提取器工具 `tools/card_contract_extractor/`（BYO-scripts，只含工具代码、不含数据或校准）。它不包含决斗引擎、LLM 客户端/控制器或快照 dryrun sidecar，也不含卡牌契约数据；真实引擎推演在独立仓库 `ygo-flow-dryrun`（AGPL-3.0-or-later）。
 
 ## 已知限制
 
@@ -172,6 +187,7 @@ LLM 并不把大部分时间花在“下一步做什么”的战略上，而是�
 - 性能证据来自私有 YgoPlayer 参考控制器及其事件日志，不能在本仓库复现；早期测量来自旧版 JSON 骨架（69b614e），不代表当前 3.0 DSL 的性能。
 - 前后对比是初步的：一波进行中的四个 session、前 90 个决策事件，没有完赛与胜率；95.3%/97.4% 是 85 次 LLM 决策的样本，不是整轮或受控估计；也没有把测量到的变化与棋力变化挂钩。
 - 本仓库测试是纯 DSL/检查器/合成卡库单测；控制器级集成与真实快照测试留在私有主仓和 dryrun 仓库。
+- 卡牌契约提取器只做 Lua 静态轻解析（不执行 Lua、不做真实结算）；复杂动态 filter/分支可能标 `dynamic`/`unknown`，`complete` 不等于已验证；契约只是辅助，真实引擎为准。真实卡库的端到端验证不在本仓库，仓库不含任何卡牌数据或生成契约。
 - prompt skills 是中文且未翻译；它们是 prompt 资产，不是库代码。
 - 五套示例 flow 与卡组是具体策略资产；是否适合你的用途请自行判断/替换。
 - 运行时从不执行任意代码，但也不能证明效果一定会结算；真实引擎 offer 才是事实。
@@ -179,11 +195,11 @@ LLM 并不把大部分时间花在“下一步做什么”的战略上，而是�
 
 ## 当前发布范围（未公开部分）
 
-- **已同步**：`ygo_flow/` 的 DSL 文本层、canonical 校验/执行器、编译器/行号/静态检查、flow work/library/review、dryrun HTTP 客户端、条件/响应计划辅助；`skills/ygo-flow-dsl` 与 `skills/ygo-flow-authoring`；合成卡库单测。
-- **不在本仓库（私有 L3 / 数据）**：`default_chain.py`、`manager.py`、`pilot.py`、经验脚本运行/复盘（P6）、卡牌契约库生成数据（含卡文/卡名/效果文本，不能原样公开）、真实 `cards.cdb`/Lua、训练与成本统计数据。真实快照/引擎测试在主仓与 `ygo-flow-dryrun`；公开包测试使用合成卡库（`tests/fixture_db.py`）。
+- **已同步**：`ygo_flow/` 的 DSL 文本层、canonical 校验/执行器、编译器/行号/静态检查、flow work/library/review、dryrun HTTP 客户端、条件/响应计划辅助；`skills/ygo-flow-dsl` 与 `skills/ygo-flow-authoring`；合成卡库单测；卡牌契约静态提取器工具代码（`tools/card_contract_extractor/`）与公开文档/合成 fixture 测试。
+- **不在本仓库（私有 L3 / 数据）**：`default_chain.py`、`manager.py`、`pilot.py`、经验脚本运行/复盘（P6）、卡牌契约数据（含卡文/卡名/效果文本，不能公开）、契约校准脚本/校准数据/场景、真实 `cards.cdb`/Lua、训练与成本统计数据。真实快照/引擎测试在主仓与 `ygo-flow-dryrun`；公开包测试使用合成卡库（`tests/fixture_db.py`）。
 - **待持续同步**：更完整的公开单测、示例 flow 的 3.0 版本、文档与代码的细节对齐。仓库处于高频开发期，欢迎以 main 最新代码为准。
 
-> 许可提醒：卡牌契约数据（卡文、效果文本、卡名/卡号/脚本片段）来自 Konami/ProjectIgnis 素材，受版权与上游许可约束；本仓库不包含这些数据，如需卡牌契约请使用自备 `cards.cdb`/Lua 在本地生成。
+> 许可提醒：卡牌契约提取器读取的 OCGCore Lua 脚本、`cards.cdb` 及派生的契约数据（卡文、效果文本、卡名/卡号/脚本片段）归上游与权利人所有（脚本常见 GPL-2.0 等，以数据源为准；卡名/卡文/卡图受 Konami 版权与商标约束）；本仓库只含 MIT 的工具代码，不包含这些数据，也不提供校准脚本/数据。请使用自备 `cards.cdb`/Lua 在本地生成，**生成的契约数据只留本地使用，不要再分发**。
 
 ## 许可与归属
 
