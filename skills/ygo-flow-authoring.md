@@ -197,7 +197,7 @@
 ### 10.2 `chain` = 发动效果（引擎窗口由执行层适配）
 
 - `chain <卡> { effect { ... } }` 表达“发动这张卡的效果”。引擎可能推 `select_chain`，也可能推 `select_effect_yn` / `select_yesno`（`params.card` 指向这张卡）：对同一张卡的 yn 窗口，`chain` 隐含 `yes`，且显式 `chain` 优先于 `auto.select_effect_yn`。
-- `effect { }` 空块 = 明确声明“不发动”该卡的登场诱发；不要为登场诱发写 `effect_yes` / `effect_no` 教学步骤（其它 y/n 窗口仍可用基础步骤）。
+- `chain <卡> { }`（空块）只表示发动、不写显式结算步骤（`effect { }` 可省略，由引擎/默认链处理）；要表示不发动登场诱发，用 `chain_pass`，或在 `spsummon_effect` 宏里写空块/`pass`/`effect_no`。不要为登场诱发写 `effect_yes` / `effect_no` 教学步骤（其它 y/n 窗口仍可用基础步骤）。
 - 未写连锁的己方连锁窗口由执行层按“不连锁”处理；想明确不连锁可写 `chain_pass`。
 
 ### 10.3 `spsummon_effect` 编译期宏（效果特召 + 登场诱发）

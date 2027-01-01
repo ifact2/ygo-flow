@@ -59,7 +59,7 @@ effect {
 - 行动头：`activate / summon / spsummon / set_monster / set_spell / reposition`；`chain 卡名 { ... }` 是我方连锁；`opp chain 卡名 { ... }` 是预期对手动作（见 3.4）。
 - 含决策步骤的 `cost`/`effect` 必须写出；省略只对全自动块或 `auto` 覆盖的提示成立，**不绕过逐行动最小结算**（真实 dryrun 仍要求每个 activate/summon/spsummon 推进到结算完成，或按合法未知截断）。
 - **`chain` 块合法内容只有** `cost { ... }` / 嵌套 `chain`/`opp chain` / `pass` / `effect { ... }` / 平级 `place`（手写 `resume` 已关闭）。提示步骤（`option`/`select_card`/`effect_yes`/`effect_no`/`position` 等）不能裸写在 chain 块内，必须包进 `effect { ... }`（cost 步骤进 `cost { ... }`）。`return unknown` 也不能写在 chain 直接层——它只能写在产生未知的 `effect {}`/`cost {}` 最后一行，否则报 `text_scope_violation`（不是 `chain_unsupported_stmt`）。反例 `chain 灰流丽 { option 0 }` 报 `chain_unsupported_stmt`（带 1-based 行列/snippet；提示写 `effect { … }`）。只有真正缺 `}` 才报 `text_unbalanced`；`opp <action>` 块同理（`opp_unsupported_stmt`）；**不做自动补 `}`**。
-- **`chain` = 发动效果（规则语义）**：`chain <卡> { effect { ... } }` 表达发动这张卡的效果；引擎可能推 `select_chain` offer，也可能推 `select_effect_yn`/`select_yesno`（`params.card` 指向该卡）。对同一张卡的 yn 窗口，`chain` 隐含 `yes`（运行期与 dryrun 同源），且显式 `chain` 优先于 `auto.select_effect_yn`。`effect { }` 空块 = 明确不发动该卡的登场诱发；登场诱发不要写 `effect_yes`/`effect_no`。
+- **`chain` = 发动效果（规则语义）**：`chain <卡> { effect { ... } }` 表达发动这张卡的效果；引擎可能推 `select_chain` offer，也可能推 `select_effect_yn`/`select_yesno`（`params.card` 指向该卡）。对同一张卡的 yn 窗口，`chain` 隐含 `yes`（运行期与 dryrun 同源），且显式 `chain` 优先于 `auto.select_effect_yn`。`chain <卡> { }`（空块）只表示发动、不写显式结算步骤（`effect { }` 可省略，由引擎/默认链处理）；要表示不发动登场诱发，用 `chain_pass`，或在 `spsummon_effect` 宏里写空块/`pass`/`effect_no`。登场诱发不要写 `effect_yes`/`effect_no`。
 - **`end` 与 End 阶段**：`end` 结束回合；flow 在该步完成。flow 执行 `end` 后若未在 `end` 之后写 `chain`/`chain_pass`/`phase End`，本回合 End 阶段由我方发起的 `select_chain` 窗口由执行层机械 pass（强制窗口取首个 forced）；`chain_owners` 含 opponent/unknown 的响应窗口不受影响。想在 End 阶段行动，在同一 flow 的 `end` 之后写 `chain`/`chain_pass` 或 `phase End` 块。
 
 ### 3.2 提示步骤
@@ -106,12 +106,10 @@ end
 # ygo-flow-text/3.0
 activate 闪刀起动-交闪
 opp chain 灰流丽 {
-  cost { }
   chain 闪刀起动-连刀 {
     cost { select_card [闪刀机-大黄蜂浮游单元] count=1 }
     effect { select_card [闪刀姬-飒天] count=1 }
   }
-  effect { }
 }
 effect { select_card [闪刀起动-连刀, 闪刀机-黑寡妇抓锚] count=1 }
 ```
@@ -165,7 +163,7 @@ effect {
   spsummon_effect <被特召卡> {        # 具体卡号 | 完整卡名 | card_id=N | card="卡名"
     place zone=monster column=5       # 可选一条；引擎问 select_place 时按声明回答
     chain <被特召卡> { effect { ... } } # 发动登场诱发（独立效果发动，隐含 yes）
-    # 空块 / pass / effect_no = 不发动可选登场诱发
+    # 宏块整体为空（不写 chain）/ pass / effect_no = 不发动可选登场诱发
   }
 }
 ```

@@ -2,11 +2,18 @@
 
 本仓库的变更记录。仓库处于**高频开发状态**：main 直推、无版本化发布、无稳定性保证；API/DSL 可能随时变化。
 
+## 2027-01-01 — 示例与文档精简：去掉可省的空 `effect { }`（L1）
+
+- examples/flows（02/03）、examples/text/live-twin-chain.flow、README §6 的 Live☆Twin 示例删去空 `effect { }`：`chain <卡> { }` 只声明发动、不写显式结算步骤（`effect { }` 可省）；`opp chain` 假设块不再写空 `effect { }`；`chain X` 后仍必须有 `{ ... }` 块（parser 规则，已实测）。
+- docs/flow-text-3.0.md（§3.4 对手作用域示例、§3.1/§3.8 语义）、docs/design-20270101.md、skills/ygo-flow-dsl/references/{actions-and-chains,control-flow}.md、skills/ygo-flow-authoring.md（示例与 §10 增补）同步精简与语义澄清：`effect { }` 可省；要表示不发动登场诱发用 `chain_pass`，或在 `spsummon_effect` 宏里写空块/`pass`/`effect_no`，而不是空 effect。
+- 示例修正：Live☆Twin 昵称对应按 cdb 核定——**小红=直播☆双子 姬丝基勒（36326160，①从卡组特召「璃拉」）**、**小蓝=直播☆双子 璃拉（73810864，①从卡组特召「姬丝基勒」）**；示例场景改为通召小红（姬丝基勒）→ 特召小蓝（璃拉）→ 对手灰流丽 → 我方手牌「直播☆双子 璃拉·甜蜜」无效；02 的 @cards/宏目标/注释、README §6、examples/text/live-twin-chain.flow 同步修正。
+- 验证：5 个 examples/flows/*.flow + examples/text/live-twin-chain.flow 全部重新 parse/静态 compile 通过（03 用 opponent_response=True）；公开测试 64 OK；public_repo_check 通过。
+
 ## 2027-01-01 — 同步头注释 meta、spsummon_effect 宏、动态 entry、chain/end 语义、设计哲学与示例重写（L1）
 
 ### 代码同步（来自 YgoPlayer 主仓，累积自上次同步 722da18 之后）
 
-- `ygo_flow/flow.py`、`flow_text.py`、`flow_compile.py`：头注释 `@intent/@cards/@kind/@requires` 解析为 `doc.meta`（soft；`validate_flow_meta`）；`spsummon_effect` 编译期宏；手写 `resume` 关闭（`text_resume_dynamic_only` / `resume_dynamic_only`），只保留提交层动态 entry；`chain` 对同名卡 `select_effect_yn`/`select_yesno` 隐含 yes（优先于 `auto.select_effect_yn`），`effect { }` 空块=不发动登场诱发；runtime/dryrun 错误保留 `line/column/snippet/reason`。
+- `ygo_flow/flow.py`、`flow_text.py`、`flow_compile.py`：头注释 `@intent/@cards/@kind/@requires` 解析为 `doc.meta`（soft；`validate_flow_meta`）；`spsummon_effect` 编译期宏；手写 `resume` 关闭（`text_resume_dynamic_only` / `resume_dynamic_only`），只保留提交层动态 entry；`chain` 对同名卡 `select_effect_yn`/`select_yesno` 隐含 yes（优先于 `auto.select_effect_yn`），`chain <卡>` 声明发动、宏内空块/`pass`/`effect_no`=不发动登场诱发；runtime/dryrun 错误保留 `line/column/snippet/reason`。
 - 新增 `ygo_flow/flow_macro.py`：`spsummon_effect` 静态预览 / 引擎引导展开（保守模式候选、意图冲突拒绝、ambiguous/unresolved）/ 旧平铺 gate / line_map 重排 / 展开证据。
 - `ygo_flow/flow_locate.py`、`flow_work.py`、`flow_library.py`、`core_dryrun.py`：宏缓存 `<rel>.macro`、`flow_work.load_doc` 优先返回已验证展开 doc、`flow_library.save_flow` 校验 meta 并缓存 `meta_kind/meta_cards/meta_schema`、`core_dryrun` 支持 `optimistic_unknown` 参数/复用快照/`public_issue` 保留行号字段。
 - `skills/ygo-flow-dsl/**` 主册+六册重新同步并泛化私有路径；`skills/ygo-flow-authoring.md` 末尾新增 §10 2027-01-01 增补（meta/chain/宏/动态 entry/end/行号）；新增 `skills/ygo-asset-curation/**`（复盘专用资产整理方法论：主册 + 4 分册，`scope=review`）并登记 `skills/manifest.json`（14 skills）。

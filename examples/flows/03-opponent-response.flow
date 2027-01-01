@@ -9,8 +9,5 @@
 # 普通己方回合 compile 会因没有已承诺动作报 single_step_flow，这是期望行为。
 
 opp chain "增殖的G" {
-  chain "灰流丽" {
-    effect { }
-  }
-  effect { }
+  chain "灰流丽" { }
 }

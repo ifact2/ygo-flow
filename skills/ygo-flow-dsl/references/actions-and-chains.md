@@ -104,6 +104,8 @@ end
 ### 2.1 `chain` 块里能写什么（硬规则）
 只允许：`cost { ... }`、嵌套的 `chain ... { ... }` / `opp chain ... { ... }`、`pass`、`effect { ... }`、平级 `place`；`return unknown` 写在产生未知的 `effect {}` 最后一行（不能裸写在 chain 直接层/文件顶层/phase 直接层：`text_scope_violation`）。不写 `resume`（手写渠道已停用）。
 
+- `chain 卡名 { }`（空块）合法且最简：只声明发动、不写显式结算步骤（`effect { }` 可省略，由引擎/默认链处理）；空块不是“不发动”。要声明不发动用 `chain_pass`，或在 `spsummon_effect` 宏里写空块/`pass`/`effect_no`。
+
 - 提示步骤（`option` / `select_card` / `effect_yes` / `effect_no` / `position` 等）**不能裸写在 chain 块内**，必须包进 `effect {}`（cost 步骤进 `cost {}`）。
 - 反例：`chain 灰流丽 { option 0 }` → `chain_unsupported_stmt`（提示“提示步骤请写 effect { … }”）。正例：`chain 灰流丽 { effect { option 0 } }`。
 - 子块顺序：`cost` → `chain`/`opp chain` → `pass` → `effect`；乱序报 `chain_stmt_out_of_order`。
@@ -132,9 +134,7 @@ chain_pass
 ```flow
 # 预期对手用 灰流丽 连锁我的 交闪；命中后我继续检索
 activate 63166095                        # 闪刀起动-交闪
-opp chain 灰流丽 {
-  effect { }
-}
+opp chain 灰流丽 { }
 effect {
   select_card card_id=9726840 count=1 zone=deck
 }
@@ -153,7 +153,6 @@ opp chain 灰流丽 {
       select_card card_id=90673288 count=1 zone=extra
     }
   }
-  effect { }
 }
 effect { select_card card_id=9726840 count=1 zone=deck }
 end
@@ -165,9 +164,7 @@ end
 <!-- dsl-example: {"opponent_response": true} -->
 ```flow
 # 对方回合：交 灰流丽 无效当前效果（card_id 优先）
-chain 14558127 {                         # 灰流丽
-  effect { }
-}
+chain 14558127 { }                       # 灰流丽
 ```
 
 多层连锁（同一连锁栈依次询问）：
@@ -175,12 +172,8 @@ chain 14558127 {                         # 灰流丽
 <!-- dsl-example: {"opponent_response": true} -->
 ```flow
 # 对方回合：先交 灰流丽，再交 增殖的G（按窗口顺序写）
-chain 14558127 {                         # 灰流丽
-  effect { }
-}
-chain 23434538 {                         # 增殖的G
-  effect { }
-}
+chain 14558127 { }                       # 灰流丽
+chain 23434538 { }                       # 增殖的G
 ```
 
 ## 5. 战斗与阶段推进

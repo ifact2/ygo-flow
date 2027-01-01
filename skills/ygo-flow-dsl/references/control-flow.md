@@ -142,9 +142,7 @@ phase Draw {
 ```flow
 # 对方从主要阶段进入战斗阶段时，我方交 灰流丽
 opp phase Battle on_mismatch=interrupt {
-  chain 14558127 {                       # 灰流丽
-    effect { }
-  }
+  chain 14558127 { }                     # 灰流丽
 }
 ```
 
