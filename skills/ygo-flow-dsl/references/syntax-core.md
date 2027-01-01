@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # syntax-core — ygo-flow-text/3.0 完整语法与错误码
 
-> 本册是 `ygo-flow-dsl` 的语法分册（load_skill id `ygo-flow-dsl-syntax`）。主册见 `skills/ygo-flow-dsl/SKILL.md`。实现权威：`ygo_flow/flow_text.py`（解析/错误码）、`ygo_flow/flow.py`（校验/执行）、`ygo_flow/flow_compile.py`；设计契约：`docs/flow-text-3.0.md`、`docs/flow-text-3.0.md`。所有 `flow` 代码块均由 `the maintainers example verifier` 用真实 cards.cdb 离线 compile 验证。
+> 本册是 `ygo-flow-dsl` 的语法分册（load_skill id `ygo-flow-dsl-syntax`）。主册见 `skills/ygo-flow-dsl/SKILL.md`。实现权威：`ygo_flow/flow_text.py`（解析/错误码）、`ygo_flow/flow.py`（校验/执行）、`ygo_flow/flow_compile.py`；设计契约：`docs/flow-text-3.0.md`。所有 `flow` 代码块均由 `the maintainers example verifier` 用真实 cards.cdb 离线 compile 验证。
 
 ## 1. 文件形态
 - `.flow` 文件是 **ygo-flow-text/3.0 裸正文**：开头直接是执行语句；可用首行 `# ygo-flow-text/3.0`（手写可省，解析器自动识别）。

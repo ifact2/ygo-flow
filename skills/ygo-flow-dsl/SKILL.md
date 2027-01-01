@@ -7,7 +7,7 @@ version: 1.0.0
 
 # YGO Flow DSL 3.0（书写主册）
 
-> 单一权威：flow 文本写法以本 skill（本文件 + `references/`）为准。`ygo-flow-authoring` 保留方法论/复盘生命周期/历史说明，与本 skill 冲突处以本 skill 为准；`docs/flow-text-3.0.md` 与 `docs/flow-text-3.0.md` 是实现与契约来源。
+> 单一权威：flow 文本写法以本 skill（本文件 + `references/`）为准。`ygo-flow-authoring` 保留方法论/复盘生命周期/历史说明，与本 skill 冲突处以本 skill 为准；`docs/flow-text-3.0.md` 是实现与契约来源。
 
 ## 路由
 - 前提：无
