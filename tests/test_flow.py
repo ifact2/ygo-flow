@@ -110,13 +110,18 @@ class FlowValidationTests(FlowTestBase):
                 flow_engine.validate_flow(bad, card_db=self.cdb, deck_ids=self.ids)
 
     def test_example_flows_validate_structurally(self):
+        from ygo_flow import flow_compile, flow_text
         root = os.path.join(os.path.dirname(HERE), "examples", "flows")
-        names = sorted(n for n in os.listdir(root) if n.endswith(".json"))
+        names = sorted(n for n in os.listdir(root) if n.endswith(".flow"))
         self.assertEqual(len(names), 5)
         for name in names:
             with open(os.path.join(root, name), "r", encoding="utf-8") as f:
-                doc = json.load(f)
-            flow_engine.validate_flow(doc)  # structural only; no real card data
+                text = f.read()
+            doc = flow_text.parse_flow_text(text)
+            res = flow_compile.compile_flow_text(
+                text, deck="ExampleDeck",
+                opponent_response=name.startswith("03-"))
+            self.assertTrue(res.get("ok"), (name, res.get("errors")))
             self.assertIsNotNone(flow_engine.peek(flow_engine.new_state(doc),
                                                   fx.make_obs()))
 
