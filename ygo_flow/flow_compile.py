@@ -623,10 +623,12 @@ def entry_skeleton_errors(skeleton, ctx, card_db=None):
 def resume_skeleton_errors(expect, text):
     """Validate a continuation file's executed scope skeleton.
 
-    `expect` is the flow_continue payload of the previous plan:
-    {"flow_id": ..., "skeleton": [...], "resolution_cut": bool}.  The
-    skeleton written before the bare `resume` marker must equal the
-    previous plan's executed trailing action chain (op + card identity only).
+    `expect` is the previous-plan context: {"flow_id": ..., "skeleton": [...],
+    "resolution_cut": bool} for a flow_continue after a legal unknown cut, or
+    {"skeleton": [...], "active_interrupt": true} for a replan while the active
+    flow's innermost action is still resolving.  The skeleton written before
+    the bare `resume` marker must equal that plan's trailing action chain
+    (op + card identity only).
     Returns [] when the file has no skeleton (plain resume), when the text has
     syntax errors (already reported by the parser), or when it matches.
     """
@@ -657,11 +659,12 @@ def resume_skeleton_errors(expect, text):
                      "resume_skeleton[0]: 续写文件写了作用域骨架，但当前没有上一段 flow 的续写信息；"
                      "骨架只能用于紧接上一段 flow 的 resume 续写（不是新计划）",
                      "没有 flow_continue 上下文，无法校验作用域骨架")]
-    if not expect.get("resolution_cut"):
+    if not expect.get("resolution_cut") and not expect.get("active_interrupt"):
         return [_err("resume_skeleton_not_cut",
-                     "resume_skeleton[0]: 上一段 flow 不是在合法未知截断（resolution_cut）处结束；"
+                     "resume_skeleton[0]: 上一段 flow 不是在合法未知截断（resolution_cut）处结束，"
+                     "当前也没有仍在中途结算的中断 flow（active_interrupt）；"
                      "当前没有可退出的嵌套作用域，不要保留骨架。续写未执行未来请直接写裸 resume 关键字",
-                     "骨架只表达未知截断后当前仍在哪个嵌套 action/chain 作用域内")]
+                     "骨架只能表达未知截断或结算中断后当前仍在哪个嵌套 action/chain 作用域内")]
     prev = expect.get("skeleton") if isinstance(expect.get("skeleton"), list) else []
     _cmp = skeleton_compare(prev, got)
     if _cmp.get("ok"):
@@ -766,6 +769,26 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
                 and line_map is None and isinstance(template_doc, dict)):
             return _annotate_entry_errors(errs, text, template_doc, resume_entry)
         return _annotate_errors(errs, text, doc=doc, dsl_map=line_map)
+    # 2027-01-01 scope syntax (user ruling): a continuation/replan at a
+    # resolution prompt must keep the action skeleton.  Text sources are
+    # enforced by the parser (text_scope_violation).  Canonical JSON stays
+    # loadable for stored assets (existing P6/library flows keep working),
+    # but on the allow_short continuation path a plain JSON doc with bare
+    # top-level settlement prompt steps is rejected: use the text resume
+    # skeleton, an in-file resume doc, or a dynamic entry (instantiated suffix).
+    if out.get("source_format") == "json" and allow_short:
+        _in_file_resume = isinstance(doc, dict) and isinstance(doc.get("resume"), dict)
+        _dynamic_entry = (isinstance(resume_entry, dict)
+                          and resume_entry.get("mode") == "dynamic")
+        if not _in_file_resume and not _dynamic_entry:
+            try:
+                _sv = flow_text.walk_settlement_scope_violations(doc)
+            except Exception:
+                _sv = []
+            if _sv:
+                out["errors"] = _ann(_sv)
+                out["scope_violation"] = True
+                return out
     # 2026-12-31 single_step_flow: a prompt-only flow is only allowed as a
     # continuation/replan at a resolution prompt with real-engine proof.
     # Record the shape so callers can enforce the engine proof after dryrun.

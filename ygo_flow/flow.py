@@ -298,26 +298,26 @@ LLM_FLOW_HINT = (
     "【行动块】header 后可跟同级 cost { } / chain 卡名 { ... } / effect { ... }（含决策步骤必须写；全自动可省略）；结算顺序=嵌套顺序（chain 内 effect 先结算，外层 effect 后）。"
     "chain 卡名 { ... } 是我方连锁（select_chain 的 chain offer）；opp chain 卡名 { ... } 是预期对手动作（编译 scope+opponent match；on_mismatch=skip|interrupt；对手 cost/effect 是假设，运行期不执行）。opp 只能加在动作头前。"
     "【阶段锚定·2027-01-01】phase <name> { ... }（name=Draw/Standby/Main1/Battle/Main2/End，大小写不敏感，只能顶层语句序列；不能嵌进 if/while/branch/scope/chain/activate）是执行锚点不是安装条件；头不消耗 prompt，块内首步回答当前 prompt。匹配=我方回合+obs.phase 命中（Battle 覆盖 BattleStart/BattleStep/Damage/DamageCal/Battle）+当前 prompt 是该阶段决策面（Draw/Standby/End→select_chain；Main1/Main2→select_idle；Battle→select_battle/select_chain）；进入后块内步骤顺序执行。锚前中间 prompt 必须由前序块/auto/policy 覆盖，否则 phase_anchor_not_matched 中断→replan（不等待/不跳过）。"
-    "phase 块内带卡 chain（chain 卡名 { effect {...} }，非 chain_pass）或动作 op 才算已承诺结构；己方回合裸 chain 仍 single_step_flow 拒；空 phase 块 empty_phase_block 拒；phase 块内只有 pass/chain_pass/纯提示仍拒。锚定内带卡 chain 按逐行动结算（真实 dryrun 必须证明结算完成或合法未知截断；return unknown 作最后语句）。"
+    "phase 块内带卡 chain（chain 卡名 { effect {...} }，非 chain_pass）或动作 op 才算已承诺结构；己方回合裸 chain 仍 single_step_flow 拒；空 phase 块 empty_phase_block 拒；phase 块内只有 pass/chain_pass/纯提示仍拒。锚定内带卡 chain 按逐行动结算（真实 dryrun 必须证明结算完成或合法未知截断；return unknown 写在产生未知的 chain 的 effect{} 内最后一行）。"
     "【对方回合响应 flow·2027-01-01】对方回合的实质决策（手坑/诱发/连锁响应）也必须用 flow 表达连锁栈："
     "写 chain 卡名 { effect { ... } }（要交的卡；可按连锁层写多个 chain 块），或 chain_pass（显式断言不连锁）。"
     "flow 写了的层依次执行，没写的后续连锁层自动机械 pass（不再额外询问）；flow 打完即止。只有 policy 明确 ask 的窗口才进 LLM；"
     "强制/唯一 offer 与只有 no 的窗口由确定性层直接回答。对方回合 authoring 是唯一允许顶层 chain 卡名 / chain_pass-only 短 flow 的场景"
     "（它们是显式的手坑/不连锁断言，不是纯提示回答）；己方回合的 single_step_flow 规则不变。"
-    "opp phase Battle { chain 卡名 { effect {...} } }（可选参数 on_mismatch=skip|interrupt 直接写在 { 前，如 opp phase Battle on_mismatch=interrupt { ... }；不要写方括号）匹配对方进入该阶段的时点（obs-diff phase_enter，对手回合；dryrun 驱动对方转阶段；on_mismatch 默认 skip）。示例：phase Draw { chain 绚岚之见神 { effect { option 0 } } return unknown }。resume 可以写在 phase 块内。"
-    "【chain 块合法内容】cost {} / effect {} / chain / opp chain / pass / return unknown / 平级 place（+ 退出点 resume）。提示步骤（option/select_card/effect_yes/effect_no/position 等）不能裸写在 chain 块内——必须包进 effect { ... }（cost 步骤写进 cost { ... }）：正例 chain 卡 { effect { option 0 } }；反例 chain 卡 { option 0 } 会报 chain_unsupported_stmt（chain 块内不支持 'option'…提示步骤请写 effect { … }），这时改语句位置而不是调括号；只有真的缺 } 才报 text_unbalanced；编译器不会自动补 }。"
+    "opp phase Battle { chain 卡名 { effect {...} } }（可选参数 on_mismatch=skip|interrupt 直接写在 { 前，如 opp phase Battle on_mismatch=interrupt { ... }；不要写方括号）匹配对方进入该阶段的时点（obs-diff phase_enter，对手回合；dryrun 驱动对方转阶段；on_mismatch 默认 skip）。示例：phase Draw { chain 绚岚之见神 { effect { option 0 return unknown } } }。resume 可以写在 phase 块内。"
+    "【chain 块合法内容】cost {} / effect {} / chain / opp chain / pass / 平级 place（+ 退出点 resume）；return unknown 写在产生未知的 effect{} 最后一行（不能裸写在 chain 直接层/文件顶层/phase 直接层：text_scope_violation）。提示步骤（select_card/effect_yes/effect_no/option/position/place/announce 等）不能裸写在 chain 块内——必须包进 effect { ... }（cost 步骤写进 cost { ... }）；也不能写在顶层语句序列或 phase 块直接层，只能写在触发它的 action/chain 的 cost{}/effect{}（或这些块内的 if/while/branch）：文件头裸 select_card 会报 text_scope_violation（这是结算提示步骤，需要外层动作/结算作用域）。正例 chain 卡 { effect { option 0 } }；反例 chain 卡 { option 0 } 会报 chain_unsupported_stmt（chain 块内不支持 'option'…提示步骤请写 effect { … }），这时改语句位置而不是调括号；只有真的缺 } 才报 text_unbalanced；编译器不会自动补 }。"
     "【逐行动最小结算】每个 activate/summon/spsummon 必须各自推进到结算完成（回到 select_idle/select_battle/duel_end）：用 follow/后续步骤或 auto 覆盖 select_card/option/effect_yes/no/position/place/chain 等结算提示；"
-    "否则真实 dryrun 报 resolution_incomplete（带行号）。唯一合法提前结束是 return unknown（必须是最后一条可执行语句），且只有行动中已实际引入未知信息（抽卡身份/对方隐藏选择）才可截断；"
+    "否则真实 dryrun 报 resolution_incomplete（带行号）。唯一合法提前结束是 return unknown（写在产生未知的行动 effect{}（或 cost{}）块内最后一条可执行语句；文件顶层/phase 直接层/chain 直接层写会报 text_scope_violation），且只有行动中已实际引入未知信息（抽卡身份/对方隐藏选择）才可截断；"
     "引入未知后运行期在下一结算提示给一次 flow_continue 续写机会。没有单独的 cut/exit op。"
     "【卡指称与消歧】优先级 card_id（密码）> card（精确卡名）> name_contains（子串列表）；card 不再做子串。"
     "可选 zone=/location=（互斥）：hand/deck/monster(4)/spell(8)/field(=场上 12)/grave(16)/banished(32)/extra(64)/field_zone(256)/pendulum(512)；注意 place zone=field 是场地魔法区 256。place 落位只用场上位置：place 序号、place（省略=机械默认）或 zone=monster column=5|6（EMZ 格）；zone=extra(64) 是额外卡组选卡区域（select_card zone=extra 用），不能用于落位。"
     "同名多张用 zone 限定或 index=N/offer=N（0 基：该步选择器+区域+文本过滤后的候选 offer 顺序；attack 先按 prefer 排序；select_card 用 index 时 count 必须为 1 或 min=1）。"
     "无限定且命中候选数超过要消耗的数量 → compile/dryrun 出 card_ref_ambiguous warning（带行号，不失败，提示加 zone/index）；运行期按 offer 顺序取第一个/前 n 个并发 flow_card_ref_ambiguous 事件。"
-    "select_card [names] 是优先顺序+补足；names 元素可混写卡名字符串与整数 card_id（整数按 card_id 匹配，如 select_card [76072561] 或 [76072561, 闪刀姬=零露]）；auto 的 names 同规则。严格筛选写 card/card_id/name_contains 或 zone+index。"
-    "【select_unselect_card·2027-01-01】Link 素材/SelectSubGroup 等 select_unselect_card prompt 由现有 select_card 步骤回答（不新增 op）：写 `select_card [卡名或id...] count=N zone=...`；引擎按目标卡自动逐个 toggle（u:/us:，已选多出的会取消）并在满足 min/max 后自动 finish，这个多步状态由 flow 运行时内部记账，不需要写多个步骤。候选不足/条件不满足（比如目标卡不在 offers、finishable=false 且无法满足 min）会 step_no_legal_mapping 中断→replan；不要伪造 finish。`count=0` 表示空选择（有 cancel offer 发 cancel，否则 finish）。该 prompt 属结算提示，select_card 步骤必须被触发行动的 follow/后续步骤覆盖。"
-    "【续写·裸 resume】续写文件保持原语法，只在退出点位置写裸关键字 resume（不带 {}；全文件最多一个）。resume 之前=已执行上下文/骨架（不编译不重放；动作头 op+卡名链必须匹配上一段尾部行动链，否则 resume_skeleton_mismatch 带行号；上一段必须是合法未知截断 resolution_cut）。"
+    "select_card [names] 是优先顺序+补足；names 元素可混写卡名字符串与整数 card_id（整数按 card_id 匹配，如 select_card [76072561] 或 [76072561, 闪刀姬=零露]）；auto 的 names 同规则。单卡可省略列表：select_card 卡名 / select_card 76072561 等价于 [卡名]/[76072561]（多卡或优先级必须写列表；带 =/空格/括号/# 的卡名仍要双引号）。严格筛选写 card/card_id/name_contains 或 zone+index。"
+    "【select_unselect_card·2027-01-01】Link 素材/SelectSubGroup 等 select_unselect_card prompt 由现有 select_card 步骤回答（不新增 op）：写 `select_card [卡名或id...] count=N zone=...`；引擎按目标卡自动逐个 toggle（u:/us:，已选多出的会取消）并在满足 min/max 后自动 finish，这个多步状态由 flow 运行时内部记账，不需要写多个步骤。候选不足/条件不满足（比如目标卡不在 offers、finishable=false 且无法满足 min）会 step_no_legal_mapping 中断→replan；不要伪造 finish。`count=0` 表示空选择（有 cancel offer 发 cancel，否则 finish）。该 prompt 属结算提示，select_card 步骤必须写在触发行动的 effect{}（cost 写 cost{}）或 follow/后续步骤里，不能文件头/顶层裸写。"
+    "【续写·裸 resume】续写文件保持原语法，只在退出点位置写裸关键字 resume（不带 {}；全文件最多一个）。resume 之前=已执行上下文/骨架（不编译不重放；动作头 op+卡名链必须匹配上一段尾部行动链，否则 resume_skeleton_mismatch 带行号；上一段必须是合法未知截断 resolution_cut，或当前仍有在飞行动的中断重规划且骨架与该 flow 尾部行动链一致）。行动仍在结算中的续写必须保留外层骨架：activate 卡名 换行 effect { resume 换行 select_card [...] ... }（chain/嵌套 chain 同理，resume 放在 effect{} 的退出点）；不允许文件头裸写 select_card/effect_yes/option/position/place 等结算步骤（text_scope_violation），要么文件内 resume 保骨架，要么走动态 entry。"
     "resume 之后=可执行续写：按「当前块剩余→逐层出块后外层块后续（如外层 effect）→最外层新步骤」展开成扁平执行序列；三层嵌套（如 activate 交闪 → chain 连刀 → chain 零衣/见神）每层后续都可在原位重写并带 if 分叉。"
-    "resume 可以写在最外层、行动头 follow/chain 块内和 phase 块内；不能写在 if/while/branch/scope/opp 块内。续写从当前 prompt 接管，首步必须是当前 prompt 的答案（choice 可省略由入口推导；写了必须一致）；整个续写序列由真实 dryrun 从当前快照逐段校验（错位带源码行号）；按未知截断后的续写必须有引擎证明把中断行动推进到结算完成。"
+    "resume 可以写在最外层（其后只能接动作/assert 等顶层语句，不能直接接结算提示步骤）、行动头 follow/chain/effect 块内和 phase 块内；不能写在 if/while/branch/scope/opp 块内。续写从当前 prompt 接管，首步必须是当前 prompt 的答案（choice 可省略由入口推导；写了必须一致）；整个续写序列由真实 dryrun 从当前快照逐段校验（错位带源码行号）；按未知截断后的续写必须有引擎证明把中断行动推进到结算完成。"
     "【校验/工具】错误带 1-based line/column/snippet/reason/code/step/path，按行修改 → compile/dryrun → 再提交。无法紧凑表达或旧 JSON 步骤（如 repeat）用 raw {...} 逃生口。"
     "被中断/走完后继续用 flow_file 提交新计划（不要只给单步裸 choice；authoring 场景禁止裸 choice）。关键假设点写 assert id=... label=... expect=[...]（数值 {stat,cmp,value} / 卡区 {side,zone,card|card_id|name_contains,exists|count} / all/any/not）；真实 dryrun 失败 assert_failed 带行号，运行期失败/未知中断 replan。"
     "阶段规划必须产出完整 flow（不是只写 phase_policy/plan 文本）：包含要发动的卡/动作及之后所有必然后续 prompt 的步骤，每个 activate/summon/spsummon 推进到结算完成。"
@@ -329,7 +329,7 @@ FLOW_TOOL_HINT = (
     "【flow 工作文件工具 flow_tool（flow-authoring 时可用；决策工具循环里是 flow_write/flow_read/flow_list/flow_compile/flow_dryrun/flow_delete/flow_install）】"
     "一次一个工具调用（把整个 JSON 作为回答）："
     '{"flow_tool":{"tool":"write","path":"draft.flow","mode":"replace","content":"<3.0 裸正文文本>"}} / '
-    '{"flow_tool":{"tool":"write","path":"draft.flow","mode":"append_steps","steps":[...]}} / '
+    '（整文件覆盖用 replace；旧 append_steps+JSON steps 仅兼容） / '
     '{"flow_tool":"read","path":"draft.flow"} / {"flow_tool":"list"} / '
     '{"flow_tool":"delete","path":"old.flow"} / '
     '{"flow_tool":"compile","path":"draft.flow"} / {"flow_tool":"dryrun","path":"draft.flow"} → '
@@ -338,7 +338,7 @@ FLOW_TOOL_HINT = (
     "文件存 data/flow_work/<sid>/ 持久复用（跨回合可见，复盘也能读到）；新草稿写 .flow（3.0 裸正文，自动识别文本）；.json 仍可作兼容输入。"
     "写前先 flow_tool list/read 查看本局已有草稿并复用/增量修改（同一文件可反复 compile）；被打回重试或 fallback 后重新进入 authoring 时，沙箱里的旧草稿仍在，不要无视已有文件从零重写。"
     "路径只允许沙箱内相对 .json/.md/.flow，禁止 ../、绝对路径与盘符。"
-    "【省略与默认链】select_card 省略 count = 引擎固定数量（多选写 count=min|max|N；写了但超出 [min,max] 带行号失败）；唯一 option / 只有 yes 的 effect_yn|yesno 自动结算、无需步骤（flow.auto 显式映射是断言不回退）；未写 place/己方 chain 时：经验脚本默认（经同一 dryrun 编译验证，source=exp_default）> 机械默认（source=flow_auto）；compile/dryrun 的 default_chain 字段列出每次接管的 script/confidence/verified_by/尝试次数。"
+    "【省略与默认链】select_card 省略 count = 引擎固定数量（多选写 count=min|max|N；写了但超出 [min,max] 带行号失败）；单卡糖：select_card 卡名 / select_card 76072561 等价于 select_card [卡名]/[76072561]（单卡可省列表，多卡/优先级必须写 [..]；带 = 等特殊字符的卡名要加双引号）；唯一 option / 只有 yes 的 effect_yn|yesno 自动结算、无需步骤（flow.auto 显式映射是断言不回退）；未写 place/己方 chain 时：经验脚本默认（经同一 dryrun 编译验证，source=exp_default）> 机械默认（source=flow_auto）；compile/dryrun 的 default_chain 字段列出每次接管的 script/confidence/verified_by/尝试次数。"
     "【卡牌契约·2027-01-01】写卡前/遇到连锁卡可用 flow_tool card_info 查契约：{\"flow_tool\":{\"tool\":\"card_info\",\"card\":\"卡名\"}}（也接受 id 密码）；返回 cost 是否选卡、effect 结算会问的 select_card/option/yes-no 顺序与候选范围、触发时点、校准状态；authoring 提示会附当前卡组核心卡紧凑摘要。"
     "【留存 flow 只读+无注入】{\"flow_tool\":{\"tool\":\"library_list\"}} / {\"flow_tool\":{\"tool\":\"library_read\",\"ref\":\"library:<deck>/<id>\"}} 可读 app/flows 资产与当前 P6 库；执行留存 flow 必须显式提交 flow_file=\"library:<deck>\" 或 \"library:<deck>/<id>\"。"
     "没有卡组默认 flow 的自动安装/注入：不写 chain/chain_pass 或 auto.select_chain 时己方 select_chain 窗口走机械默认（非 forced pass / 首个 forced），不会替你连锁；combo 要自己写 chain 并把连锁卡自己的结算选择写全（如交闪上连锁连刀，连刀要写送墓场上卡 + 额外卡组选闪刀姬两段 select_card）。"
@@ -3451,9 +3451,25 @@ def try_execute(state, prompt, params, offers, obs, bailout=False, bailout_auto=
                                "phase 头不消耗 prompt，也不是安装条件")
                               % (_ph, _ow, (obs or {}).get("phase"),
                                  (obs or {}).get("turn_player"), prompt)}
+        # 2027-01-01 wording fix: list the canonical step op first and make
+        # clear the parenthesised names are ENGINE PROMPTS the step answers
+        # (select_card answers both select_card and select_unselect_card
+        # prompts; select_unselect_card is not a writable op).
+        _answers = OP_PROMPTS.get(step.get("op")) or ()
+        _detail = (("next step is %s (answers %s prompts), current prompt is %s" % (
+                    step.get("op"), "/".join(_answers), prompt))
+            if _answers else
+            ("next step is %s (answers no engine prompt), current prompt is %s" % (
+                step.get("op"), prompt)))
+        if prompt == "select_unselect_card":
+            # 2027-01-01 r12 follow-up: the same actionable wording as the
+            # dryrun sidecar.  select_unselect_card IS modeled (one select_card
+            # step answers it); the real gap is the missing step in effect{}.
+            _detail += ("；select_unselect_card 由现有 select_card 步骤合并回答：请把 "
+                        "select_card [目标卡...] count=N 补到当前动作的 effect{} 内（不新增 op；"
+                        "运行时自动逐个 toggle，满足 min/max 后 finish）")
         return {"kind": "interrupt", "reason": "prompt_mismatch",
-                "step": step, "detail": "next step is for %s, current prompt is %s" % (
-                    ",".join(OP_PROMPTS.get(step.get("op")) or ()), prompt)}
+                "step": step, "detail": _detail}
     return {"kind": "interrupt", "reason": "too_many_optional_skips",
             "step": peek(state, obs, prompt=prompt, opp_actions=opp_actions),
             "detail": "optional skip limit exceeded"}

@@ -56,8 +56,11 @@ class Dsl20270101Tests(unittest.TestCase):
         self.assertEqual(auto["choice"], ["c0"])
 
     def test_parser_diagnostics_for_equals_and_action_block(self):
+        # 2027-01-01 scope syntax: settlement prompt steps only live inside
+        # the triggering action's effect{}/cost{} block.
         with self.assertRaises(flow_text.FlowTextError) as cm:
-            flow_text.parse_flow_text("select_card [A=B]")
+            flow_text.parse_flow_text(
+                'activate "Fixture Courier"\neffect {\n  select_card [A=B]\n}')
         e = cm.exception
         self.assertEqual(e.code, "text_missing_value")
         self.assertIn("card_id", e.message)

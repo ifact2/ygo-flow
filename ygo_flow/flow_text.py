@@ -7,8 +7,8 @@ Pure stdlib.  Parsing returns a plain JSON dict (existing flat action/follow
 schema plus additive metadata: top-level "annotations", "returns" and
 scope "opponent_plan").  Engine/validator/runtime ignore those metadata.
 
-See the flow-text design notes (v2.0) and the archived v1.0 spec.  Public
-API:
+See the flow-text design notes (v2.0) and the archived v1.0
+spec.  Public API:
   TEXT_VERSION, SCHEMA
   FlowTextError(code, message, reason, line, column, snippet, as_error())
   is_text_dsl(text) -> bool
@@ -60,6 +60,18 @@ _AUTO_PROMPTS = frozenset(("select_card", "select_option", "select_effect_yn",
                            "select_yesno", "select_position", "select_chain"))
 _COVER_OPS = frozenset(("activate", "announce", "chain", "chain_pass", "effect_no",
                         "effect_yes", "option", "place", "position", "select_card"))
+# 2027-01-01 user ruling (scope syntax): settlement prompt steps answer a prompt
+# produced while an action/chain resolves; they may only be written inside a
+# resolution scope (an action/chain `cost {}` / `effect {}` block, or control
+# flow nested in one).  `chain` / `chain_pass` are the action that opens a
+# select_chain response window (OP_PROMPTS names select_chain, but the OP action
+# kind is chain), so a top-level `chain 卡名 { ... }` / `chain_pass` stays legal
+# (opponent_response short flow).  `return unknown` has the same scope rule: it
+# marks the unknown produced inside that action's effect/cost resolution.
+_SETTLEMENT_PROMPT_OPS = frozenset((
+    "select_card", "effect_yes", "effect_no", "option", "position", "place",
+    "announce",
+))
 
 # Environment variables (read-only; mirrors flow.STATE_CONDITIONS, 33 keys).
 _NUMERIC_ENV = {
@@ -192,6 +204,21 @@ def _strip_bom(text):
     if isinstance(text, str) and text.startswith("\ufeff"):
         return text[1:]
     return text
+
+
+def _expand_card_array(val):
+    """2027-01-01 single-card sugar for card-name/card-id array fields.
+
+    In every card array position a lone card name (str) or card_id (non-bool
+    int) expands to the canonical one-element array; multi-card arrays must
+    stay written as lists.  Anything else is returned unchanged so the
+    existing positional / validator diagnostics keep reporting their own
+    type errors."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (str, int)):
+        return [val]
+    return val
 
 
 def is_text_dsl(text):
@@ -936,6 +963,71 @@ def _resume_marker_conflict_error(resume=None, entry=None, line=1, column=1, src
         reason="文内 resume 与动态 entry 不能同时生效")
 
 
+def walk_settlement_scope_violations(doc):
+    """Canonical-JSON scan for the 2027-01-01 scope syntax rule.
+
+    Returns [{code, path, op, message, reason}] for settlement prompt steps
+    that are NOT inside a resolution scope.  Canonical JSON has no cost{} /
+    effect{} wrappers: an action/chain's `follow` list is the canonical form
+    of those blocks, so every follow list is a resolution scope (control flow
+    inside it inherits the scope).  A top-level `if`/`while`/`branch`/`phase`
+    body is NOT a resolution scope: a prompt step there is just a bare
+    prompt answer, exactly what the text parser rejects with
+    text_scope_violation.  `chain`/`chain_pass` are action-opening steps and
+    `assert` is a checkpoint, so neither is a settlement prompt step.
+    """
+    out = []
+    if not isinstance(doc, dict):
+        return out
+    prompt_ops = _SETTLEMENT_PROMPT_OPS
+
+    def walk(steps, prefix, in_resolution):
+        if not isinstance(steps, list):
+            return
+        for i, st in enumerate(steps):
+            if not isinstance(st, dict):
+                continue
+            p = "%s[%d]" % (prefix, i)
+            op = st.get("op")
+            if op in prompt_ops and not in_resolution:
+                out.append({
+                    "code": "text_scope_violation",
+                    "path": p + ".op",
+                    "op": op,
+                    "message": (
+                        "%s 是结算提示步骤，但它在顶层/没有外层动作结算作用域的 follow 内："
+                        "select_card/effect_yes/effect_no/option/position/place/announce 只能写在触发它的 "
+                        "activate/summon/spsummon/chain 等动作的 follow（文本 DSL 的 effect{}/cost{}）内。"
+                        "续写场景：用文本 resume 骨架（activate <卡> 换行 effect { resume 换行 %s ... }）"
+                        "或动态 entry（resume:true + entry）；否则改写为完整动作计划" % (op, op)),
+                    "reason": ("结算提示步骤缺少外层动作/结算作用域；"
+                               "文件头裸 select_card 式续写不再合法"),
+                })
+            if isinstance(st.get("follow"), list):
+                walk(st.get("follow"), p + ".follow", True)
+            if op == "if":
+                walk(st.get("then") or [], p + ".then", in_resolution)
+                walk(st.get("else") or [], p + ".else", in_resolution)
+            elif op in ("while", "repeat"):
+                walk(st.get("steps") or [], p + ".steps", in_resolution)
+            elif op == "branch":
+                for ci, case in enumerate(st.get("cases") or []):
+                    if isinstance(case, dict):
+                        walk(case.get("steps") or [], "%s.cases[%d].steps" % (p, ci),
+                             in_resolution)
+                walk(st.get("default") or [], p + ".default", in_resolution)
+            elif op in ("scope", "phase"):
+                walk(st.get("steps") or [], p + ".steps", in_resolution)
+            if op == "scope" and isinstance(st.get("opponent_plan"), dict):
+                plan = st.get("opponent_plan") or {}
+                for key in ("cost", "effect"):
+                    if isinstance(plan.get(key), list):
+                        walk(plan.get(key), "%s.opponent_plan.%s" % (p, key), True)
+
+    walk(doc.get("steps"), "steps", False)
+    return out
+
+
 def prepare_doc_from_source(text, flow_id=None, resume=None, entry=None):
     """Single source-preparation entry for compile/flow_work (RFC 3.4 matrix).
 
@@ -1051,6 +1143,10 @@ class _Parser(object):
         self._terminated = False
         self._returns = False
         self._plan_depth = 0
+        # 2027-01-01 scope syntax: >0 while parsing an action/chain cost{} or
+        # effect{} block (control-flow blocks inherit the value).  Settlement
+        # prompt steps and `return unknown` are only legal there.
+        self._res_scope = 0
         self.nodes = {"": {"path": "", "start": 0, "end": self.n, "parent": None,
                            "children": []}}
         self.step_by_path = {}
@@ -1063,6 +1159,10 @@ class _Parser(object):
         self.flow_id = flow_id
         self.entry = entry
         self._resume_entry_meta = None
+        # Container path (e.g. steps[0].follow / steps[0].follow[0].then)
+        # of the `return unknown` statement, recorded by _parse_steps so the
+        # serializer can put it back inside the same effect{} scope.
+        self._return_container = None
 
     # ------------------------------------------------------------ positions
     def _loc(self, pos=None):
@@ -1087,6 +1187,34 @@ class _Parser(object):
         raise FlowTextError(code, "第 %d 行第 %d 列：%s" % (line, col, message),
                             line=line, column=col,
                             snippet=self._snippet_at(line), reason=reason or message)
+
+    def _settlement_scope_error(self, op, pos):
+        """text_scope_violation for a settlement prompt outside a resolution scope."""
+        if self._res_scope > 0:
+            return
+        self._err(
+            "text_scope_violation",
+            "%s 是结算提示步骤（引擎提问的选卡/是否/选项/位置/落位/声明），只能写在触发它的 "
+            "activate/summon/spsummon/set_monster/set_spell/reposition/chain 等动作的 effect{}（cost 里的"
+            "选卡写 cost{}），或这些块内的 if/while/branch 里；不能写在顶层语句序列或 phase 块的直接层。"
+            "正确写法：activate <卡名> 换行 effect { %s }。若是效果结算中断后的续写：保留外层骨架，"
+            "在 effect{} 当前退出点写裸 resume 再写续写步骤（activate <卡名> 换行 effect { resume 换行 %s }），"
+            "或用动态 entry（resume:true + entry 指向模板中能回答当前提示的步骤）。" % (op, op, op),
+            pos,
+            "结算提示步骤缺少外层动作/结算作用域（应写在 action/chain 的 cost{}/effect{} 内）")
+
+    def _return_scope_error(self, pos):
+        """text_scope_violation for `return unknown` outside a resolution scope."""
+        if self._res_scope > 0:
+            return
+        self._err(
+            "text_scope_violation",
+            "return unknown 只能写在产生未知的行动的 effect{}（或 cost{}）块内，并作为该块最后一条"
+            "可执行语句；不能写在文件顶层、phase 块、chain 块直接层或动作头之外。"
+            "正确写法：activate <卡名> 换行 effect { ... 换行 return unknown }。"
+            "若是结算中断续写：在 effect{} 退出点写裸 resume 再写续写步骤，不要用顶层 return unknown 结束文件。",
+            pos,
+            "return unknown 缺少外层结算作用域（应写在产生未知的行动 effect{}/cost{} 内）")
 
     # ------------------------------------------------------------ scanning
     def _peek(self):
@@ -1311,7 +1439,8 @@ class _Parser(object):
             self._err("text_missing_value",
                       "缺少值（遇到 =）：字符串/卡名含 = 等特殊字符请加双引号"
                       "（如 \"闪刀姬=零露\"），或改用 card_id <数字>"
-                      "（如 select_card [76072561] / card_id=76072561）",
+                      "（如 select_card [76072561] / card_id=76072561；"
+                      "单卡可写 select_card 76072561）",
                       None,
                       "裸词里的 = 被当成 key=value 分隔符；卡名/字符串含 =、空格、"
                       "ASCII 括号或 # 时必须加双引号，或改用整数 card_id")
@@ -1409,8 +1538,14 @@ class _Parser(object):
         if var in _NAME_ENV:
             self._skip_inline()
             val = self._parse_value(True)
+            # 2027-01-01 single-card sugar: a lone card name (no [..]) expands
+            # to the canonical one-element names array.  This env variable only
+            # accepts names, so ints still fall through to the type error.
+            val = _expand_card_array(val)
             if not isinstance(val, list) or any(not isinstance(x, str) for x in val):
-                self._err("text_bad_condition", "%s 需要卡名列表 [..]" % var)
+                self._err("text_bad_condition",
+                          "%s 需要卡名列表 [..] 或单个卡名（如 %s 灰流丽；元素只接受卡名）"
+                          % (var, var))
             return {var: val}
         self._err("text_bad_condition", "未知环境变量 %r（只支持只读环境变量清单，见规范 §7）" % var)
 
@@ -1599,7 +1734,15 @@ class _Parser(object):
         self._resolve_annotations()
         self._remap_resume_annotations()
         if self._returns:
-            self.doc["returns"] = [{"reason": "unknown"}]
+            _ret = {"reason": "unknown"}
+            _rc = self._return_container
+            if self._resume_path_map:
+                # in-file resume / dynamic entry flatten: the executable suffix
+                # is the flat top-level sequence and the return ends it.
+                _rc = "steps"
+            if isinstance(_rc, str) and _rc:
+                _ret["container"] = _rc
+            self.doc["returns"] = [_ret]
         return self.doc
 
     # ------------------------------------------------------ v3.0 bare body
@@ -1945,7 +2088,11 @@ class _Parser(object):
                     self._err("text_syntax", "auto 条目应为 key=value 或 key: value")
                 self.i += 1
                 self._skip_inline()
-                obj[k] = self._parse_value(False)
+                _val = self._parse_value(False)
+                if k == "names" and key in ("select_card", "select_chain"):
+                    # 2027-01-01 single-card sugar for auto names= too.
+                    _val = _expand_card_array(_val)
+                obj[k] = _val
             if not obj:
                 self._err("text_syntax", "auto 条目 %s 缺少参数（或改用 %s: <JSON>）" % (key, key))
             auto[key] = obj
@@ -1964,6 +2111,10 @@ class _Parser(object):
             idx = start_index + len(steps)
             path = "%s[%d]" % (container, idx)
             st = self._parse_stmt(path, parent)
+            if st is None and self._terminated and self._return_container is None:
+                # `return unknown` is not a step; remember which block scope
+                # holds it (must end up inside an effect{}/cost{}).
+                self._return_container = container
             if st is not None:
                 steps.append(st)
 
@@ -2023,7 +2174,11 @@ class _Parser(object):
                         self._err("text_removed_field", "note 字段已移除；请用 # 注释（或 # @note: ...）", save)
                     if w == "op" or w in step:
                         self._err("text_duplicate_field", "字段 %s 重复" % w, save)
-                    step[w] = self._parse_value(False)
+                    _val = self._parse_value(False)
+                    if w == "names":
+                        # 2027-01-01 single-card sugar: names=卡名 / names=76072561
+                        _val = _expand_card_array(_val)
+                    step[w] = _val
                     continue
                 self.i = save
             if pos_used:
@@ -2086,7 +2241,11 @@ class _Parser(object):
                 self._err("text_syntax", "cost 之后必须跟 { ... } 块")
             self.i += 1
             self._pending_container = "%s.follow" % path
-            cost = self._parse_steps("%s.follow" % path, path, len(follow))
+            self._res_scope += 1
+            try:
+                cost = self._parse_steps("%s.follow" % path, path, len(follow))
+            finally:
+                self._res_scope -= 1
             self._expect_close_brace()
             follow.extend(cost)
             self._consume_flat_places(path, follow, path)
@@ -2122,13 +2281,20 @@ class _Parser(object):
                 self._err("text_syntax", "effect 之后必须跟 { ... } 块")
             self.i += 1
             base = len(follow)
-            effect_steps = self._parse_steps("%s.follow" % path, path, base)
+            self._res_scope += 1
+            try:
+                effect_steps = self._parse_steps("%s.follow" % path, path, base)
+            finally:
+                self._res_scope -= 1
             self._expect_close_brace()
             effect_present = bool(effect_steps)
             # effect with only comments/return is auto-only (no decision steps)
             follow.extend(effect_steps)
             self._consume_flat_places(path, follow, path)
         elif words and words[0] == "return":
+            # direct action-level return unknown: position the error on the
+            # return line (it is a scope violation unless inside effect{}/cost{})
+            self._skip_separators()
             self._parse_return_stmt()
         if follow:
             step["follow"] = follow
@@ -2349,7 +2515,11 @@ class _Parser(object):
                 if self._peek() != "{":
                     self._err("text_syntax", "cost 之后必须跟 { ... } 块")
                 self.i += 1
-                cost = self._parse_steps("%s.follow" % path, path, len(follow))
+                self._res_scope += 1
+                try:
+                    cost = self._parse_steps("%s.follow" % path, path, len(follow))
+                finally:
+                    self._res_scope -= 1
                 self._expect_close_brace()
                 follow.extend(cost)
                 self._consume_flat_places(path, follow, path)
@@ -2386,11 +2556,16 @@ class _Parser(object):
                             self._err("text_syntax", "effect 之后必须跟 { ... } 块")
                         self.i += 1
                         base = len(follow)
-                        effect_steps = self._parse_steps("%s.follow" % path, path, base)
+                        self._res_scope += 1
+                        try:
+                            effect_steps = self._parse_steps("%s.follow" % path, path, base)
+                        finally:
+                            self._res_scope -= 1
                         self._expect_close_brace()
                         follow.extend(effect_steps)
                         self._consume_flat_places(path, follow, path)
                     elif words and words[0] == "return":
+                        self._skip_separators()
                         self._parse_return_stmt()
                     self._skip_separators()
                     _maybe_resume_tail()
@@ -2456,8 +2631,12 @@ class _Parser(object):
                 self._err("text_syntax", "cost 之后必须跟 { ... } 块")
             self.i += 1
             self._plan_depth += 1
-            plan_cost = self._parse_steps("%s.opponent_plan.cost" % path, path, 0)
-            self._plan_depth -= 1
+            self._res_scope += 1
+            try:
+                plan_cost = self._parse_steps("%s.opponent_plan.cost" % path, path, 0)
+            finally:
+                self._res_scope -= 1
+                self._plan_depth -= 1
             self._expect_close_brace()
         # chain slot: our executable response or nested opponent action
         our_steps = []
@@ -2482,8 +2661,12 @@ class _Parser(object):
                 self._err("text_syntax", "effect 之后必须跟 { ... } 块")
             self.i += 1
             self._plan_depth += 1
-            plan_effect = self._parse_steps("%s.opponent_plan.effect" % path, path, 0)
-            self._plan_depth -= 1
+            self._res_scope += 1
+            try:
+                plan_effect = self._parse_steps("%s.opponent_plan.effect" % path, path, 0)
+            finally:
+                self._res_scope -= 1
+                self._plan_depth -= 1
             self._expect_close_brace()
         self._skip_separators()
         if self._peek() != "}":
@@ -2654,6 +2837,8 @@ class _Parser(object):
     def _parse_return_stmt(self):
         if self._plan_depth > 0:
             self._err("text_syntax", "opp 的假设块（cost/effect）内不允许 return unknown")
+        if self._res_scope <= 0:
+            self._return_scope_error(self.i)
         self._consume_word("return")
         self._skip_inline()
         if not self._at_keyword("unknown"):
@@ -2696,7 +2881,11 @@ class _Parser(object):
                         self._err("text_removed_field", "note 字段已移除；请用 # 注释（或 # @note: ...）", save)
                     if w == "op" or w in step:
                         self._err("text_duplicate_field", "字段 %s 重复" % w, save)
-                    step[w] = self._parse_value(False)
+                    _val = self._parse_value(False)
+                    if w == "names":
+                        # 2027-01-01 single-card sugar: names=卡名 / names=76072561
+                        _val = _expand_card_array(_val)
+                    step[w] = _val
                     continue
                 self.i = save
             if pos_used:
@@ -2705,6 +2894,11 @@ class _Parser(object):
                               "%s 的位置参数里出现裸值 =：字符串/卡名含 = 等特殊字符请加双引号"
                               "（如 %s \"闪刀姬=零露\"），或改用整数 card_id（如 %s 76072561）"
                               % (op, op, op))
+                if op == "select_card":
+                    self._err("text_bad_positional",
+                              "select_card 只有一个位置参数；多张卡或候选优先级必须写成列表："
+                              "select_card [卡A, 卡B]（单卡才可省略列表："
+                              "select_card 卡名 / select_card 76072561）")
                 self._err("text_bad_positional",
                           "一个步骤最多一个位置参数（若写的是 `activate 卡名 {`：动作块不能直接跟 `{`；"
                           "请换行写 `effect { ... }`，即 `activate 卡名` 换行 `effect { select_card [...] }`）")
@@ -2728,6 +2922,10 @@ class _Parser(object):
             else:
                 self._err("text_bad_positional", "%s 的位置参数应为卡名或整数卡号" % op)
         elif op == "select_card":
+            # 2027-01-01 single-card sugar: select_card 卡名 / select_card 76072561
+            # is exactly select_card [卡名] / [76072561]; lists are unchanged
+            # (bare words after the first positional still error).
+            val = _expand_card_array(val)
             key = "names" if isinstance(val, list) else "__bad__"
         elif op == "option":
             key = "index" if isinstance(val, int) and not isinstance(val, bool) else "__bad__"
@@ -2739,6 +2937,12 @@ class _Parser(object):
             self._err("text_bad_positional", "%s 不接受位置参数；请写成 key=value" % op)
             return
         if key == "__bad__":
+            if op == "select_card":
+                self._err("text_bad_positional",
+                          "select_card 的位置参数应为卡名、整数卡号或卡名/卡号列表"
+                          "（单卡可省列表：select_card 灰流丽 / select_card 76072561；"
+                          "多卡或候选优先级必须写列表：select_card [卡A, 卡B]）；收到 %r"
+                          % (val,))
             self._err("text_bad_positional", "%s 的位置参数类型不对：%r" % (op, val))
         if key in step:
             self._err("text_duplicate_field", "步骤字段 %s 重复" % key)
@@ -2749,16 +2953,13 @@ class _Parser(object):
         start = self.i
         word = self._read_ident()
         if word == "return":
-            if self._plan_depth > 0:
-                self._err("text_syntax", "opp 的假设块（cost/effect）内不允许 return unknown", start)
-            self._skip_inline()
-            if not self._at_keyword("unknown"):
-                self._err("text_syntax", "return 只能写 return unknown")
-            self._read_ident()
-            self._terminated = True
-            self._returns = True
-            self._end_statement()
+            self.i = start
+            self._parse_return_stmt()
             return None
+        if word in _SETTLEMENT_PROMPT_OPS and self._res_scope <= 0:
+            # 2027-01-01 scope syntax: a settlement prompt step must stay in
+            # the action/chain resolution scope that triggered it.
+            self._settlement_scope_error(word, start)
         if word == "opp":
             _w = self._peek_words(2)
             if _w and _w[0] == "phase":
@@ -2778,11 +2979,28 @@ class _Parser(object):
                           "phase 块只能写在顶层语句序列（不能写进 if/while/branch/chain/"
                           "activate/scope/opp 等块内）；首期只支持顶层", start)
             return self._parse_phase(False, path, parent, start)
+        if word == "auto":
+            # 2027-01-01 r12 sky-03: an `auto { ... }` block written after the
+            # steps was parsed as a plain step and its `{...}` fell into the
+            # embedded-JSON parser, misreporting text_bad_json_value at the
+            # auto body.  `auto` is a leading mechanical declaration only.
+            self._skip_inline()
+            if self._peek() in ("{", ":"):
+                self._err(
+                    "text_auto_block_not_leading",
+                    "auto 块只能写在文件前导（所有步骤之前），不能写在步骤之后或嵌套块内；"
+                    "请把 auto { ... } 移到文件最前面（第一条步骤之前）",
+                    start,
+                    "auto 是文件前导的机械默认声明；写在步骤之后不会被当作 auto 块")
+            self.i = start
         if word == "raw":
             self._add_node(path, parent, start)
             val = self._parse_value(False)
             self._end_statement()
             self._finish_node(path)
+            if (isinstance(val, dict) and val.get("op") in _SETTLEMENT_PROMPT_OPS
+                    and self._res_scope <= 0):
+                self._settlement_scope_error(str(val.get("op")), start)
             self._register_step(path, val)
             return val
         if word in ("else", "case"):
@@ -3101,6 +3319,64 @@ class _Serializer(object):
     def __init__(self, doc):
         self.doc = doc
         self.anns = _annotation_map(doc)
+        # 2027-01-01 scope syntax: `return unknown` must be rendered inside the
+        # effect/cost block that holds it (doc['returns'][0]['container']), not
+        # appended at top level.  Legacy docs without a recorded container use
+        # the last follow list (last action effect) as a legal fallback.
+        self._container_len = {}
+        self._last_follow = None
+        self.return_container = None
+        try:
+            self._scan_containers(doc)
+            returns = doc.get("returns") if isinstance(doc, dict) else None
+            if (isinstance(returns, list) and len(returns) == 1
+                    and isinstance(returns[0], dict)
+                    and returns[0].get("reason") == "unknown"):
+                rc = returns[0].get("container")
+                if not (isinstance(rc, str) and rc):
+                    rc = self._last_follow or "steps"
+                self.return_container = rc
+        except Exception:
+            self.return_container = None
+
+    def _scan_containers(self, doc):
+        """Record list lengths of every emitted container + last follow list."""
+        lengths = self._container_len
+
+        def walk_list(steps, prefix):
+            if not isinstance(steps, list):
+                return
+            lengths[prefix] = len(steps)
+            for i, st in enumerate(steps):
+                if not isinstance(st, dict):
+                    continue
+                p = "%s[%d]" % (prefix, i)
+                if isinstance(st.get("follow"), list):
+                    walk_list(st.get("follow"), p + ".follow")
+                    self._last_follow = p + ".follow"
+                op = st.get("op")
+                if op == "if":
+                    walk_list(st.get("then") or [], p + ".then")
+                    walk_list(st.get("else") or [], p + ".else")
+                elif op in ("while", "repeat"):
+                    walk_list(st.get("steps") or [], p + ".steps")
+                elif op == "branch":
+                    for ci, case in enumerate(st.get("cases") or []):
+                        if isinstance(case, dict):
+                            walk_list(case.get("steps") or [],
+                                      "%s.cases[%d].steps" % (p, ci))
+                    walk_list(st.get("default") or [], p + ".default")
+                elif op in ("scope", "phase"):
+                    walk_list(st.get("steps") or [], p + ".steps")
+                if op == "scope" and isinstance(st.get("opponent_plan"), dict):
+                    plan = st.get("opponent_plan") or {}
+                    for key in ("cost", "effect"):
+                        if isinstance(plan.get(key), list):
+                            walk_list(plan.get(key),
+                                      "%s.opponent_plan.%s" % (p, key))
+
+        if isinstance(doc, dict):
+            walk_list(doc.get("steps"), "steps")
 
     def comments(self, target, pos, indent):
         texts = self.anns.get(target, {}).get(pos, [])
@@ -3229,6 +3505,12 @@ class _Serializer(object):
             return out
         for j, ch in enumerate(children):
             out.extend(self._emit(ch, "%s[%d]" % (container, start_index + j), indent))
+        # 2027-01-01 scope syntax: emit `return unknown` inside the container
+        # that holds it (the slice that reaches the container's full length).
+        if self.return_container == container:
+            total = self._container_len.get(container)
+            if total is not None and start_index + len(children) == total:
+                out.append(" " * indent + "return unknown")
         return out
 
     def _emit_chain_or_opp(self, child, path, indent):
@@ -3753,8 +4035,14 @@ class _Serializer(object):
             if op == "chain":
                 out.append(" " * indent2 + text + " {")
                 if i == L - 1:
-                    out.append(" " * (indent2 + 2) + "resume")
-                    out.extend(_slice_lines(L, indent2 + 2))
+                    # 2027-01-01 scope syntax: a chain-level resume whose
+                    # continuation answers settlement prompts must live inside
+                    # the chain's effect{} block (prompt steps are not legal at
+                    # the chain block's direct level).
+                    out.append(" " * (indent2 + 2) + "effect {")
+                    out.append(" " * (indent2 + 4) + "resume")
+                    out.extend(_slice_lines(L, indent2 + 4))
+                    out.append(" " * (indent2 + 2) + "}")
                 else:
                     sub = _level(i + 1, indent2 + 2)
                     if sub is None:
@@ -3824,10 +4112,8 @@ class _Serializer(object):
             raise FlowTextError("text_syntax", "flow 正文无法序列化为文本（含无法表示的步骤）", 1, 1, "",
                                 "检查 unknown op / 非标准字段")
         lines.extend(body)
-        returns = doc.get("returns")
-        if (isinstance(returns, list) and len(returns) == 1 and isinstance(returns[0], dict)
-                and returns[0].get("reason") == "unknown"):
-            lines.append("return unknown")
+        # `return unknown` is emitted by _emit_children inside its effect block
+        # (2027-01-01 scope syntax); nothing is appended at the top level.
         return "\n".join(lines) + "\n"
 
 
