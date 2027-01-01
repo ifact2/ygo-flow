@@ -2,6 +2,33 @@
 
 本仓库的变更记录。仓库处于**高频开发状态**：main 直推、无版本化发布、无稳定性保证；API/DSL 可能随时变化。
 
+## 2027-01-01 — 同步头注释 meta、spsummon_effect 宏、动态 entry、chain/end 语义、设计哲学与示例重写（L1）
+
+### 代码同步（来自 YgoPlayer 主仓，累积自上次同步 722da18 之后）
+
+- `ygo_flow/flow.py`、`flow_text.py`、`flow_compile.py`：头注释 `@intent/@cards/@kind/@requires` 解析为 `doc.meta`（soft；`validate_flow_meta`）；`spsummon_effect` 编译期宏；手写 `resume` 关闭（`text_resume_dynamic_only` / `resume_dynamic_only`），只保留提交层动态 entry；`chain` 对同名卡 `select_effect_yn`/`select_yesno` 隐含 yes（优先于 `auto.select_effect_yn`），`effect { }` 空块=不发动登场诱发；runtime/dryrun 错误保留 `line/column/snippet/reason`。
+- 新增 `ygo_flow/flow_macro.py`：`spsummon_effect` 静态预览 / 引擎引导展开（保守模式候选、意图冲突拒绝、ambiguous/unresolved）/ 旧平铺 gate / line_map 重排 / 展开证据。
+- `ygo_flow/flow_locate.py`、`flow_work.py`、`flow_library.py`、`core_dryrun.py`：宏缓存 `<rel>.macro`、`flow_work.load_doc` 优先返回已验证展开 doc、`flow_library.save_flow` 校验 meta 并缓存 `meta_kind/meta_cards/meta_schema`、`core_dryrun` 支持 `optimistic_unknown` 参数/复用快照/`public_issue` 保留行号字段。
+- `skills/ygo-flow-dsl/**` 主册+六册重新同步并泛化私有路径；`skills/ygo-flow-authoring.md` 末尾新增 §10 2027-01-01 增补（meta/chain/宏/动态 entry/end/行号）；新增 `skills/ygo-asset-curation/**`（复盘专用资产整理方法论：主册 + 4 分册，`scope=review`）并登记 `skills/manifest.json`（14 skills）。
+- 未公开：`asset_inject.py`/`opponent_axis.py`（依赖私有活跃 revision/卡牌契约数据，不是通用公开面）、`manager.py`/`pilot.py`/`default_chain.py`/P6/经验脚本实现、卡牌契约数据与校准、私有 flow DSL 设计文档（公开改为 docs/flow-text-3.0.md 与 docs/design-20270101.md 更新）。
+
+### 文档与示例
+
+- README：新增 §0 设计哲学（规则语义 vs 引擎机制对照表 + English brief）、§6 Live☆Twin 完整示例（全部卡名、读法、卡名来源/教学声明）、快速开始改为 3.0 文本示例；同步代码状态、文档索引与代码现状表。
+- `docs/flow-text-3.0.md`：新增 §3.7 头注释 meta、§3.8 `spsummon_effect` 宏；§5 重写为动态 entry（手写 resume 关闭）；补充 chain/end 语义、chain 优先 auto、行号保留、错误码表与代码对应（含 `flow_macro.py`）。
+- `docs/design-20270101.md`：新增 §3.6 头注释 meta、§3.7 宏、§3.8 chain/end 规则语义；更新续写、生命周期与代码对应。
+- **examples/ 重写**：删除 5 个过时 canonical JSON（Artmage2026/Elfnote2026/HarpieAmazoness2026/LightDarkRitual2026/RaiseMoon2026）；新增 5 个当前 3.0 文本示例（`01-normal-summon-search.flow`、`02-spsummon-effect-chain.flow`（Live☆Twin，宏+opp chain）、`03-opponent-response.flow`（对方回合 `opponent_response=True`）、`04-multistep-line.flow`（phase Main1/Battle）、`05-end-turn.flow`）与 `examples/README.md`；`scripts/validate_examples.py` 改为验证 `.flow`。
+- 新增 `examples/text/live-twin-chain.flow`（README §6 同文件）；`examples/decks/*.ydk` 保留为旧卡组卡号表（提取器 `--deck` 演示，不是 flow 示例）。
+
+### 测试
+
+- 公开套件 `python -m unittest discover -s tests` → **64 tests OK**（新增 `tests/test_flow_sync_20270101.py` 8 个用例：头注释 meta 解析/行号/meta 校验与 sha、宏解析/静态预览、宏作用域与形状错误、手写 resume 拒绝+动态 entry、chain→yn、行号定位与 compact issue、宏缓存/库 meta 缓存；旧 resume 测试适配为动态 entry 规则）。
+- `python scripts/validate_examples.py <自备 cards.cdb>` → `valid_all: true`, 5/5（02 宏静态预览 `verified=false, needs_engine=true`；03 用 `opponent_response=True`）；无卡数据模式 5/5 静态 ok。
+
+### 许可/红线
+
+- 未引入真实卡文/Lua/cards.cdb/卡图/禁限表；示例卡名是提名性引用，效果注释为教学性转述；无内网地址、凭据或私有路径。
+
 ## 2027-01-01 — 同步结算作用域、单卡糖、auto 前导、`return unknown` 位置与 `prompt_mismatch` 新文案（L1）
 
 ### 代码同步（来自 YgoPlayer 主仓，累积本批四单）

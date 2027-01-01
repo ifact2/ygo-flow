@@ -2,8 +2,9 @@
 
 This repository contains no bundled third-party source code, card database,
 card scripts, card text, images or other game assets.  The files under
-`examples/flows/` and `examples/decks/` are original YgoPlayer strategy data
-and are covered by the repository LICENSE (MIT).  Card names that appear in
+`examples/flows/` (3.0 text teaching flows) and `examples/decks/` (starter deck
+card-ID lists) are original YgoPlayer example/strategy data and are covered by
+the repository LICENSE (MIT).  Card names that appear in
 flow descriptions or skill text are nominative references; the card data
 itself lives in a `cards.cdb` that *you* supply.
 
