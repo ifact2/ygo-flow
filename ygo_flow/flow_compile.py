@@ -21,6 +21,7 @@ from . import flow_locate
 from . import flow_text
 from . import flow_work
 from . import core_dryrun
+from . import flow_macro
 
 
 def flow_doc_sha256(doc):
@@ -28,8 +29,21 @@ def flow_doc_sha256(doc):
     return hashlib.sha256(json.dumps(doc, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _dsl_map_for(text):
-    """line_map when *text* is a ygo-flow-text/3.0 source; None for JSON."""
+def _dsl_map_for(text, doc=None):
+    """line_map when *text* is a ygo-flow-text/3.0 source; None for JSON.
+
+    2027-01-01 spsummon_effect: when *doc* is a macro-expanded document, the
+    original source text's line_map no longer matches its paths; the expansion
+    registers its remapped line_map keyed by (text sha, doc sha).
+    """
+    try:
+        if isinstance(doc, dict):
+            from . import flow_macro
+            lm = flow_macro.cached_line_map(text, doc)
+            if isinstance(lm, dict) and lm:
+                return lm
+    except Exception:
+        pass
     if not (isinstance(text, str) and flow_text.is_text_dsl(text)):
         return None
     try:
@@ -112,14 +126,14 @@ def _flow_id_from_path(path):
     return name
 
 
-def _doc_from_source(text, flow_id=None, resume=None, entry=None):
+def _doc_from_source(text, flow_id=None, resume=None, entry=None, card_db=None):
     """Parse JSON or text DSL -> (doc, errors, format, line_map, annotation_lines,
     resume_entry, template_doc).  Entry semantics come from the single
     flow_text.prepare_doc_from_source implementation (RFC 3.4 matrix)."""
     fmt_guess = "text" if flow_text.is_text_dsl(text) else "json"
     try:
         prepared = flow_text.prepare_doc_from_source(
-            text, flow_id=flow_id, resume=resume, entry=entry)
+            text, flow_id=flow_id, resume=resume, entry=entry, card_db=card_db)
     except flow_text.FlowTextError as exc:
         return None, [exc.as_error()], fmt_guess, None, [], None, None
     return (prepared.get("doc"), [], prepared.get("format") or fmt_guess,
@@ -163,6 +177,51 @@ def _skeleton_display(entries):
             s += " " + str(nm)
         parts.append(s)
     return " → ".join(parts)
+
+
+def _skeleton_has_identity(header):
+    """A scope header identifies its card (op alone is not an identity)."""
+    if not isinstance(header, dict):
+        return False
+    if header.get("op") == "phase":
+        return bool(header.get("phase"))
+    for k in ("card", "card_id", "name_contains", "text_contains", "names"):
+        v = header.get(k)
+        if v not in (None, "", [], ()):
+            return True
+    return False
+
+
+def skeleton_identity_missing_errors(expect):
+    """Diagnose an expected skeleton whose action headers lost card identity.
+
+    2027-01-01 r13 P0: flow_lead_step_dedup used to append open_actions without
+    step_card_identity, so the expected skeleton was a bare `activate` and the
+    resume-skeleton rule asked the model to write a bare `activate` header.
+    That is a state defect, not a flow the model can infer.  Report it clearly
+    (and recommend the dynamic-entry / plain single-step exits) instead of
+    demanding a bare op header.  The writer now always stores the identity; this
+    is the defensive fast-fail for legacy state."""
+    out = []
+    if not isinstance(expect, dict):
+        return out
+    prev = expect.get("skeleton") if isinstance(expect.get("skeleton"), list) else []
+    for i, h in enumerate(prev):
+        if not isinstance(h, dict):
+            continue
+        if not _skeleton_has_identity(h):
+            out.append({
+                "code": "resume_skeleton_identity_missing",
+                "message": (
+                    "期望骨架第 %d 层只有裸 op %r（缺少卡指称）——这是旧状态缺陷，"
+                    "不要往 flow 文件里写裸 %s；手写 resume 已停用。请改用提交层动态 entry"
+                    "（flow_file 指同一模板 + resume:true + entry:'<定位器>'），或直接按普通单步"
+                    "/新 flow 回答当前 prompt" % (i, h.get("op"), h.get("op"))),
+                "reason": "expected skeleton header lost card identity (state defect)",
+                "level": i,
+                "expected": _skeleton_display([h]),
+            })
+    return out
 
 
 
@@ -345,11 +404,32 @@ def _compare_live_stack(actions, stack, card_db=None):
     return {"ok": (True if k >= len(outer) else None), "level": None}
 
 
+def _skeleton_action_headers(stack):
+    """Action-only skeleton headers (2027-01-01 P0, r14).
+
+    `phase` / `opp phase` entries are execution anchors shown next to the
+    action skeleton, never in-flight actions themselves.  Every adapter stack
+    (flow_resume_expect, tail_chain, open_actions, obs chain, receipts) must be
+    compared action-only: a phase header in the expectation must not shift the
+    positional comparison and reject a correct dynamic entry.  Phase surface
+    validation still happens in entry_skeleton_check (against obs.phase and
+    turn_player) and is intentionally NOT dropped here.
+    """
+    out = []
+    for h in (stack if isinstance(stack, list) else []):
+        if isinstance(h, dict) and str(h.get("op") or "") != "phase":
+            out.append(h)
+    return out
+
+
 def _compare_header_stack(actions, stack, card_db=None):
-    """Compare skeleton action headers with a stack of header dicts."""
-    if not stack:
+    """Compare skeleton action headers with a stack of header dicts.
+
+    Phase anchors in the stack are display-only: compare actions only.
+    """
+    prev = _skeleton_action_headers(stack)
+    if not prev or not actions:
         return {"ok": None, "level": None}
-    prev = stack if isinstance(stack, list) else []
     idx = None
     for i in range(len(prev) - 1, -1, -1):
         if _skeleton_live_match(actions[-1], prev[i], card_db):
@@ -404,7 +484,7 @@ def entry_skeleton_check(skeleton, ctx, card_db=None):
     ctx = ctx if isinstance(ctx, dict) else {}
     obs = ctx.get("obs") if isinstance(ctx.get("obs"), dict) else {}
     prompt = str(ctx.get("prompt") or "")
-    actions = [e for e in sk if str(e.get("op") or "") != "phase"]
+    actions = _skeleton_action_headers(sk)
     action_levels = [i for i, e in enumerate(sk) if str(e.get("op") or "") != "phase"]
     phase_missing = []
     evidence = []
@@ -471,14 +551,13 @@ def entry_skeleton_check(skeleton, ctx, card_db=None):
             open_live.append(item)
     tail_live = []
     if af.get("resolution_cut") and isinstance(af.get("tail_chain"), list):
-        for h in af.get("tail_chain") or []:
-            if isinstance(h, dict):
-                item = dict(h)
-                item["source"] = "active_flow_resolution_cut"
-                if not item.get("op"):
-                    item["op"] = "activate"
-                live.append(item)
-                tail_live.append(item)
+        for h in _skeleton_action_headers(af.get("tail_chain")):
+            item = dict(h)
+            item["source"] = "active_flow_resolution_cut"
+            if not item.get("op"):
+                item["op"] = "activate"
+            live.append(item)
+            tail_live.append(item)
     chain_live = _obs_chain_live(obs)
     for c in chain_live:
         live.append(c)
@@ -551,22 +630,23 @@ def entry_skeleton_check(skeleton, ctx, card_db=None):
     outer_unchecked = False
     adapters = []
     if chain_live:
-        adapters.append(("obs_chain", chain_live, "live"))
+        adapters.append(("obs_chain", _skeleton_action_headers(chain_live), "live"))
     if open_live:
-        adapters.append(("active_flow_open_action", open_live, "live"))
+        adapters.append(("active_flow_open_action", _skeleton_action_headers(open_live), "live"))
     if tail_live:
-        adapters.append(("active_flow_resolution_cut", tail_live, "header"))
+        adapters.append(("active_flow_resolution_cut", _skeleton_action_headers(tail_live), "header"))
     if receipt_live:
-        adapters.append(("receipts", receipt_live, "live"))
+        adapters.append(("receipts", _skeleton_action_headers(receipt_live), "live"))
     fre = ctx.get("flow_resume_expect")
     if isinstance(fre, dict) and isinstance(fre.get("skeleton"), list) and fre.get("skeleton"):
-        adapters.append(("flow_resume_expect", fre.get("skeleton"), "header"))
+        adapters.append(("flow_resume_expect",
+                         _skeleton_action_headers(fre.get("skeleton")), "header"))
     for src, stack, kind in adapters:
         if kind == "live":
             cmp = _compare_live_stack(actions, stack, card_db)
         else:
             if src == "flow_resume_expect":
-                prev = [h for h in stack if isinstance(h, dict)]
+                prev = _skeleton_action_headers(stack)
                 cmp = {"ok": None, "level": None}
                 if prev:
                     k = min(len(prev), len(actions))
@@ -600,6 +680,10 @@ def entry_skeleton_check(skeleton, ctx, card_db=None):
                     "skeleton": sk, "skeleton_display": display}
         if cmp.get("ok") is True:
             checked += 1
+            # Additive: record which stack adapter confirmed the skeleton (the
+            # 2027-01-01 r14 P0 replay expects receipts + flow_resume_expect).
+            if src not in evidence:
+                evidence.append(src)
         else:
             outer_unchecked = True
     if phase_missing:
@@ -654,6 +738,18 @@ def resume_skeleton_errors(expect, text):
         return {"code": code, "message": message, "reason": reason,
                 "line": ln, "column": cl, "snippet": snip}
 
+    # Fast-fail a legacy/defective expected skeleton (bare op, no card name)
+    # before demanding that the model match it.  Hand-written resume is already
+    # rejected by the parser; this diagnostic is the fallback for old state.
+    _missing = skeleton_identity_missing_errors(expect)
+    if _missing:
+        _m0 = _missing[0]
+        e = _err(_m0.get("code"), _m0.get("message"), _m0.get("reason"))
+        for _k in ("level", "expected"):
+            if _k in _m0:
+                e[_k] = _m0[_k]
+        return [e]
+
     if not isinstance(expect, dict) or not expect:
         return [_err("resume_skeleton_no_previous",
                      "resume_skeleton[0]: 续写文件写了作用域骨架，但当前没有上一段 flow 的续写信息；"
@@ -663,7 +759,7 @@ def resume_skeleton_errors(expect, text):
         return [_err("resume_skeleton_not_cut",
                      "resume_skeleton[0]: 上一段 flow 不是在合法未知截断（resolution_cut）处结束，"
                      "当前也没有仍在中途结算的中断 flow（active_interrupt）；"
-                     "当前没有可退出的嵌套作用域，不要保留骨架。续写未执行未来请直接写裸 resume 关键字",
+                     "当前没有可退出的嵌套作用域，不要保留骨架；手写 resume 渠道已关闭（动态 entry 才是续写渠道）",
                      "骨架只能表达未知截断或结算中断后当前仍在哪个嵌套 action/chain 作用域内")]
     prev = expect.get("skeleton") if isinstance(expect.get("skeleton"), list) else []
     _cmp = skeleton_compare(prev, got)
@@ -684,7 +780,8 @@ def resume_skeleton_errors(expect, text):
 
 def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
                       path=None, validate=True, allow_short=False,
-                      opponent_response=False, resume=None, entry=None):
+                      opponent_response=False, resume=None, entry=None,
+                      macro_resolver=None, legacy_gate=None, require_verified=False):
     """Validate a ygo-flow/1 document written as JSON or ygo-flow-text/3.0.
 
     Text DSL is parsed to the same JSON doc and reported against its own
@@ -698,7 +795,8 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
            "short_plan": False, "short_path": None, "short_op": None,
            "source_format": "json", "text_version": None, "annotation_lines": [],
            "opponent_response": bool(opponent_response),
-           "opponent_response_commit": False, "resume_entry": None}
+           "opponent_response_commit": False, "resume_entry": None,
+           "macro_expansion": None, "macro_verified": None}
     # Additive (2026-12-31): truthful simulation level.  Static compile never
     # interprets card effects; the controller attaches a real OCGCORE result
     # (merge_engine_result) when a snapshot is available.
@@ -711,7 +809,8 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
     if out["source_format"] == "text":
         out["text_version"] = flow_text.text_version_of(text)
     doc, parse_errors, _fmt, line_map, annotation_lines, resume_entry, template_doc = _doc_from_source(
-        text, flow_id=_flow_id_from_path(path), resume=resume, entry=entry)
+        text, flow_id=_flow_id_from_path(path), resume=resume, entry=entry,
+        card_db=card_db)
     if parse_errors:
         out["errors"] = parse_errors
         return out
@@ -720,9 +819,79 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
     # deck keeps it and validate_flow still checks the mismatch.
     if isinstance(doc, dict) and not doc.get("deck") and deck:
         doc["deck"] = deck
+    # 2027-01-01 T1: resolve @cards names to canonical ids before the doc hash
+    # is taken (so sha covers the canonical meta the library will store).
+    if isinstance(doc, dict) and isinstance(doc.get("meta"), dict):
+        try:
+            flow_engine.normalize_flow_meta_cards(doc.get("meta"), card_db)
+        except Exception:
+            pass
+    # 2027-01-01 spsummon_effect macro expansion (compile-time only).  The
+    # resolver (managers pass flow_macro.make_resolver) expands the macro into
+    # canonical ops on the current snapshot (verified) or a static preview
+    # (verified=false, not installable), and runs the legacy-flat gate for
+    # authoring sources without macros.  Without a resolver a macro gets a
+    # static preview; engine/runtime never see the macro op.
+    _macro_res = None
+    try:
+        _has_macro = flow_macro.has_macros(doc)
+    except Exception:
+        _has_macro = False
+    if macro_resolver is not None:
+        try:
+            _macro_res = macro_resolver({
+                "doc": doc, "text": text, "line_map": line_map,
+                "source_format": out["source_format"], "path": path,
+                "card_db": card_db, "deck": deck, "deck_ids": deck_ids,
+                "obs": obs, "allow_short": allow_short,
+                "opponent_response": opponent_response, "legacy_gate": legacy_gate})
+        except Exception as exc:
+            _macro_res = {"ok": False, "doc": None, "line_map": None,
+                          "errors": [{"code": "spsummon_effect_unresolved",
+                                      "message": "spsummon_effect 宏解析器异常：" + type(exc).__name__,
+                                      "reason": "spsummon_effect 宏解析器异常"}],
+                          "warnings": [], "macro_expansion": None, "verified": False}
+    elif _has_macro:
+        _macro_res = flow_macro.expand_static(doc, card_db=card_db, text=text, line_map=line_map)
+    if isinstance(_macro_res, dict):
+        if _macro_res.get("macro_expansion") is not None:
+            out["macro_expansion"] = _macro_res.get("macro_expansion")
+        _mw = list(_macro_res.get("warnings") or [])
+        if _mw:
+            out["macro_warnings"] = _mw[:20]
+            out["warnings"] = (list(out.get("warnings") or []) + _mw)[:20]
+        if _macro_res.get("legacy_flat"):
+            out["legacy_flat"] = _macro_res.get("legacy_flat")
+        if _macro_res.get("ok") and isinstance(_macro_res.get("doc"), dict):
+            doc = _macro_res.get("doc")
+            if isinstance(_macro_res.get("line_map"), dict):
+                line_map = _macro_res.get("line_map")
+            out["macro_verified"] = bool(_macro_res.get("verified"))
+            if out.get("macro_expansion") is not None:
+                out["expanded_doc"] = doc
+                if isinstance(line_map, dict):
+                    out["macro_line_map"] = line_map
+        else:
+            _me = list(_macro_res.get("errors") or [])
+            if not _me:
+                _me = [{"code": "spsummon_effect_unresolved",
+                        "message": "spsummon_effect 宏展开失败（无错误详情）",
+                        "reason": "spsummon_effect 宏展开失败"}]
+            try:
+                if line_map is not None:
+                    _me = flow_text.attach_locations(_me, text, line_map)
+                else:
+                    _me = flow_locate.annotate_errors(_me, text, doc=doc)
+            except Exception:
+                pass
+            out["errors"] = _me[:20]
+            out["ok"] = False
+            return out
     out["annotation_lines"] = annotation_lines or []
     out["flow_id"] = doc.get("id") if isinstance(doc.get("id"), str) else None
     out["deck"] = doc.get("deck") if isinstance(doc.get("deck"), str) else None
+    if isinstance(doc.get("meta"), dict):
+        out["meta"] = copy.deepcopy(doc.get("meta"))
     out["sha256"] = flow_doc_sha256(doc)
     # Dynamic resume entry additive metadata (also present when validation fails).
     if isinstance(resume_entry, dict):
@@ -774,13 +943,13 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
     # enforced by the parser (text_scope_violation).  Canonical JSON stays
     # loadable for stored assets (existing P6/library flows keep working),
     # but on the allow_short continuation path a plain JSON doc with bare
-    # top-level settlement prompt steps is rejected: use the text resume
-    # skeleton, an in-file resume doc, or a dynamic entry (instantiated suffix).
+    # top-level settlement prompt steps is rejected: use a dynamic entry
+    # (instantiated suffix).  Hand-written resume (text or JSON resume
+    # metadata) is rejected at source preparation and is NOT an exception here.
     if out.get("source_format") == "json" and allow_short:
-        _in_file_resume = isinstance(doc, dict) and isinstance(doc.get("resume"), dict)
         _dynamic_entry = (isinstance(resume_entry, dict)
                           and resume_entry.get("mode") == "dynamic")
-        if not _in_file_resume and not _dynamic_entry:
+        if not _dynamic_entry:
             try:
                 _sv = flow_text.walk_settlement_scope_violations(doc)
             except Exception:
@@ -835,15 +1004,25 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
         return out
     errs = _ann(res.get("errors") or [])
     warns = _ann(res.get("warnings") or [])
+    # keep macro-expansion / legacy-gate warnings (set before validation)
+    _pre_warns = list(out.get("warnings") or [])
     out["errors"] = errs[:40]
-    out["warnings"] = warns[:20]
+    out["warnings"] = (list(warns) + _pre_warns)[:20]
     out["ok"] = not out["errors"]
+    if require_verified and out.get("macro_expansion") is not None and not out.get("macro_verified"):
+        out["ok"] = False
+        out["errors"] = (list(out.get("errors") or []) + [{
+            "code": "spsummon_effect_unverified",
+            "message": "spsummon_effect 宏还没有在当前对局快照上完成引擎引导展开（仅静态预览），不能提交/安装；"
+                       "请先用有当前快照的 compile/dryrun 验证，或改用显式 select_card/place/effect_*/chain 写法",
+            "reason": "spsummon_effect 宏未由真实引擎验证"}])[:40]
     return out
 
 
 def compile_flow_file(root, path, deck=None, card_db=None, deck_ids=None, obs=None,
                       allow_short=False, opponent_response=False,
-                      resume=None, entry=None):
+                      resume=None, entry=None, macro_resolver=None, legacy_gate=None,
+                      require_verified=False):
     """Read a sandbox flow file and compile it (line-numbered errors)."""
     try:
         full, rel = flow_work.resolve_path(root, path)
@@ -874,10 +1053,30 @@ def compile_flow_file(root, path, deck=None, card_db=None, deck_ids=None, obs=No
                 "warnings": [], "line_count": 0,
                 "short_plan": False, "short_path": None, "short_op": None,
                 "simulation": core_dryrun.simulation_meta(None, "compile")}
-    return compile_flow_text(text, deck=deck, card_db=card_db, deck_ids=deck_ids,
-                             obs=obs, path=rel, allow_short=allow_short,
-                             opponent_response=opponent_response,
-                             resume=resume, entry=entry)
+    _gate = legacy_gate
+    if _gate is None:
+        # canonical library flows (copied under library/) are never
+        # authoring sources: skip the legacy-flat gate for them.
+        _gate = not str(rel).replace("\\", "/").startswith("library/")
+    out = compile_flow_text(text, deck=deck, card_db=card_db, deck_ids=deck_ids,
+                            obs=obs, path=rel, allow_short=allow_short,
+                            opponent_response=opponent_response,
+                            resume=resume, entry=entry,
+                            macro_resolver=macro_resolver, legacy_gate=_gate,
+                            require_verified=require_verified)
+    # 2027-01-01: persist the engine-verified macro expansion next to the work
+    # source so work loaders / install / library promotion consume the expanded
+    # canonical doc (never the macro) for this exact source revision.
+    try:
+        if (isinstance(out, dict) and out.get("macro_verified")
+                and isinstance(out.get("expanded_doc"), dict)
+                and isinstance(out.get("macro_expansion"), dict)):
+            flow_work.write_macro_cache(root, rel, text, out.get("expanded_doc"),
+                                       out.get("macro_expansion"),
+                                       out.get("macro_line_map"), resume=resume, entry=entry)
+    except Exception:
+        pass
+    return out
 
 
 def enforce_short_plan_engine(comp, dr=None, text=None, doc=None):
@@ -914,7 +1113,7 @@ def enforce_short_plan_engine(comp, dr=None, text=None, doc=None):
            "step": None}
     errs = [err]
     if text and doc is not None:
-        errs = _annotate_errors(errs, text, doc=doc, dsl_map=_dsl_map_for(text))
+        errs = _annotate_errors(errs, text, doc=doc, dsl_map=_dsl_map_for(text, doc))
     out["errors"] = (list(out.get("errors") or []) + errs)[:40]
     out["ok"] = False
     return out
@@ -933,7 +1132,7 @@ def merge_engine_result(comp, dr, text=None, doc=None, stage="compile"):
     out["simulation"] = core_dryrun.simulation_meta(dr, stage)
     if not isinstance(dr, dict):
         return out
-    dsl_map = _dsl_map_for(text)
+    dsl_map = _dsl_map_for(text, doc)
     if dr.get("available"):
         errs = list(dr.get("errors") or [])
         if errs:
@@ -976,6 +1175,16 @@ def merge_engine_result(comp, dr, text=None, doc=None, stage="compile"):
                 out["continuation_required"] = True
         comp2 = core_dryrun.compact(dr.get("result") or {})
         comp2["simulation"] = out["simulation"]
+        # 2027-01-01: the compact dryrun summary must keep source lines too.
+        # (public_issue preserves line/column/snippet; annotate the raw engine
+        # issues that compact() just carried over.)
+        if text and doc is not None:
+            if comp2.get("errors"):
+                comp2["errors"] = _annotate_errors(
+                    comp2.get("errors"), text, doc=doc, dsl_map=dsl_map)
+            if comp2.get("warnings"):
+                comp2["warnings"] = _annotate_errors(
+                    comp2.get("warnings"), text, doc=doc, dsl_map=dsl_map)
         out["dryrun"] = comp2
     elif dr.get("degraded"):
         out["dryrun_degraded"] = dr.get("degraded")

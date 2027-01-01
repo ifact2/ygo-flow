@@ -346,9 +346,20 @@ def annotate_errors(errors, text, doc=None, default_path=None):
     src = text if isinstance(text, str) else None
     if src:
         try:
+            # 2027-01-01 spsummon_effect: a macro source's expanded doc has
+            # different paths than the authoring text; the expansion registers
+            # its remapped line_map keyed by (text sha, expanded doc sha).
+            _cached = None
+            try:
+                from . import flow_macro
+                _cached = flow_macro.cached_line_map(src, doc) if isinstance(doc, dict) else None
+            except Exception:
+                _cached = None
+            if isinstance(_cached, dict) and _cached:
+                idx = _cached
             # 2026-12-31 text DSL (ygo-flow-text/1): line_map from the parser;
             # JSON sources keep the existing brace/quote scanner.
-            if src.lstrip("\ufeff \t\r\n")[:1] not in ("{", "["):
+            elif src.lstrip("\ufeff \t\r\n")[:1] not in ("{", "["):
                 from . import flow_text
                 idx = flow_text.text_index(src)
             else:

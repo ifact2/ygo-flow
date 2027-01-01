@@ -228,6 +228,19 @@ def save_flow(revision_root, deck, flow_doc, source="review_work", origin=None,
         raise FlowLibraryError("deck_mismatch", ["flow.deck must equal library deck " + d])
     now = now or _iso()
     v = {"errors": [], "warnings": [], "ok": True, "sha256": flow_sha256(flow_doc)}
+    # 2027-01-01 T1: header meta is optional (untagged allowed) but a present
+    # meta must be valid.  Softness governs absence only.
+    try:
+        if isinstance(flow_doc.get("meta"), dict):
+            from . import flow as flow_engine
+            m_errs = flow_engine.validate_flow_meta(
+                flow_doc.get("meta"), card_db=card_db, strict=False)
+            if m_errs:
+                raise FlowLibraryError("flow_invalid_meta", [str(x)[:300] for x in m_errs[:20]])
+    except FlowLibraryError:
+        raise
+    except Exception:
+        pass
     if validate:
         v = validate_flow_doc(flow_doc, deck=d, card_db=card_db, deck_ids=deck_ids,
                               origin_obs=origin_obs)
@@ -267,6 +280,17 @@ def save_flow(revision_root, deck, flow_doc, source="review_work", origin=None,
         game_version = old.get("game_version")
     entry["source_round"] = source_round
     entry["game_version"] = game_version
+    # additive meta cache (doc is still authoritative; sha covers meta)
+    _mdoc = flow_doc.get("meta") if isinstance(flow_doc.get("meta"), dict) else None
+    if _mdoc:
+        entry["meta_kind"] = _mdoc.get("kind")
+        _mc = _mdoc.get("cards") if isinstance(_mdoc.get("cards"), list) else []
+        entry["meta_cards"] = [c for c in _mc if isinstance(c, int) and not isinstance(c, bool)][:24]
+        entry["meta_schema"] = _mdoc.get("schema")
+    else:
+        entry.pop("meta_kind", None)
+        entry.pop("meta_cards", None)
+        entry.pop("meta_schema", None)
     # A replace/promote is a new active version: clear any old deprecated block.
     entry.pop("deprecated", None)
     ax = axis if axis is not None else (old or {}).get("axis")

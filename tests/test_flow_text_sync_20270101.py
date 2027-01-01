@@ -148,18 +148,20 @@ class FlowTextSyncTests(unittest.TestCase):
                       r2["detail"])
         self.assertIn("effect{}", r2["detail"])
 
-    def test_resume_skeleton_active_interrupt(self):
+    def test_resume_is_dynamic_only_in_text(self):
+        # 2027-01-01: hand-written resume is closed; continuation uses a
+        # dynamic entry at submission time (resume:true + entry).
         text = ('activate "Fixture Courier"\neffect {\n  resume\n'
                 '  select_card 900002\n}\n')
-        res = flow_text.parse_flow_text_with_map(text)
-        got = res.resume_skeleton
-        self.assertEqual(got[0]["op"], "activate")
-        self.assertEqual(
-            flow_compile.resume_skeleton_errors(
-                {"skeleton": got, "active_interrupt": True}, text), [])
-        codes = [e["code"] for e in flow_compile.resume_skeleton_errors(
-            {"skeleton": got}, text)]
-        self.assertEqual(codes, ["resume_skeleton_not_cut"])
+        with self.assertRaises(flow_text.FlowTextError) as cm:
+            flow_text.parse_flow_text(text)
+        self.assertEqual(cm.exception.code, "text_resume_dynamic_only")
+        self.assertEqual(cm.exception.line, 3)
+        self.assertIn("resume:true", cm.exception.message)
+        self.assertIn("entry", cm.exception.message)
+        comp = flow_compile.compile_flow_text(text, deck="FixtureDeck", allow_short=True)
+        self.assertFalse(comp["ok"])
+        self.assertEqual(comp["errors"][0]["code"], "text_resume_dynamic_only")
 
 
 if __name__ == "__main__":

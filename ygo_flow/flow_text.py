@@ -73,6 +73,35 @@ _SETTLEMENT_PROMPT_OPS = frozenset((
     "announce",
 ))
 
+# 2027-01-01 user ruling: the hand-written resume channel is CLOSED.  A flow
+# file is a pure plan template; continuation is specified only at submission
+# time (JSON resume:true + entry) so a template can be reused from any entry.
+_RESUME_DYNAMIC_ONLY_MSG = (
+    "resume 不能写在 flow 文件里（会把续写中断点焊死在模板里、模板无法复用）；"
+    "续写请在提交 JSON 用 resume:true + entry:\"<定位器>\" 动态指定起点"
+    "（例如 {\"flow_file\":\"draft.flow\",\"resume\":true,\"entry\":\"activate id:63166095\"}）；"
+    "flow 文件保持纯计划，不写 resume")
+_RESUME_DYNAMIC_ONLY_REASON = (
+    "手写 resume 渠道已关闭（库 flow=纯计划模板，可任意复用）；续写用提交层动态 entry")
+
+# 2027-01-01 injection framework T1: flow file-header document comments.
+# A leading comment block is the document header only when it contains at least
+# one "@key:" metadata line; otherwise leading comments keep their old meaning
+# (ordinary annotations).  Text DSL header keys map to doc["meta"].
+HEADER_META_KEYS = ("intent", "cards", "kind", "requires", "axis", "when")
+FLOW_META_KINDS = ("card_template", "line", "response")
+_HEADER_META_RE = re.compile(r"^@([A-Za-z_][A-Za-z0-9_]*)[ \t]*:(.*)$")
+
+
+def resume_dynamic_only_error(line=1, column=1, snippet="", json_source=False):
+    """The single FlowTextError for any hand-written resume source."""
+    where = "flow JSON 的 resume 元数据" if json_source else "flow 文件里的 resume"
+    msg = "第 %d 行第 %d 列：%s 已停用。%s" % (int(line or 1), int(column or 1), where,
+                                             _RESUME_DYNAMIC_ONLY_MSG)
+    return FlowTextError("resume_dynamic_only" if json_source else "text_resume_dynamic_only",
+                         msg, line=line, column=column, snippet=snippet,
+                         reason=_RESUME_DYNAMIC_ONLY_REASON)
+
 # Environment variables (read-only; mirrors flow.STATE_CONDITIONS, 33 keys).
 _NUMERIC_ENV = {
     "you_lp": ("you_lp_gte", "you_lp_lte"),
@@ -241,8 +270,8 @@ def _snippet(text, line):
 
 
 # ------------------------------------------------------------ entry API
-# 2027-01-01 dynamic resume entry (submission-time entry; see the design
-# notes).  A template stays
+# 2027-01-01 dynamic resume entry (submission-time entry; RFC
+# the dynamic-resume design notes).  A template stays
 # untouched; the entry step is located in the parsed tree, a virtual bare
 # `resume` marker is inserted right before it, and the existing flatten rules
 # produce the executable suffix.
@@ -417,6 +446,11 @@ def apply_resume_flatten(doc, line_map, src="", entry_mode=False, orig_paths=Non
     if not found:
         return None
     found.sort(key=lambda x: line_map.get(x["path"], (0, 0))[0])
+    if not entry_mode:
+        # Hand-written resume is banned; only the internal virtual marker of a
+        # submission-time dynamic entry (entry_mode=True) may be flattened.
+        _ln, _cl = line_map.get(found[0]["path"], (1, 1))
+        raise resume_dynamic_only_error(_ln, _cl, _snippet(src, int(_ln or 1)))
     if len(found) > 1:
         first_line = line_map.get(found[0]["path"], (1, 1))[0]
         second = found[1]
@@ -883,17 +917,15 @@ def flatten_entry_doc(doc, entry, line_map=None):
     if not isinstance(doc, dict):
         raise FlowTextError("invalid_flow", "模板 flow 必须是 JSON 对象", reason="顶层必须是对象")
     if doc.get("resume") is not None:
-        raise FlowTextError("resume_marker_conflict",
-                            "模板正文已有 resume 元数据；动态 entry 不能与文内 resume 同时使用"
-                            "（先删文内 resume 再动态 entry，或继续用文内 marker）",
-                            reason="resume_marker_conflict")
+        raise resume_dynamic_only_error(1, 1, snippet=None, json_source=True)
     template = copy.deepcopy(doc)
     recs = walk_resume_positions(template)
     for r in recs:
         if isinstance(r.get("step"), dict) and r["step"].get("op") == "__resume__":
-            raise FlowTextError("resume_marker_conflict",
-                                "模板正文已有裸 resume 标记；动态 entry 不能与文内 resume 同时使用",
-                                reason="resume_marker_conflict")
+            raise FlowTextError("resume_dynamic_only",
+                                "模板步骤树含 __resume__ 标记；手写 resume 渠道已关闭，"
+                                "模板必须不含 resume（内部 marker 只由运行时注入）",
+                                line=1, column=1, reason=_RESUME_DYNAMIC_ONLY_REASON)
     resolved = resolve_entry(template, entry, line_map, src=None)
     orig_paths = {}
     for r in recs:
@@ -998,8 +1030,9 @@ def walk_settlement_scope_violations(doc):
                         "%s 是结算提示步骤，但它在顶层/没有外层动作结算作用域的 follow 内："
                         "select_card/effect_yes/effect_no/option/position/place/announce 只能写在触发它的 "
                         "activate/summon/spsummon/chain 等动作的 follow（文本 DSL 的 effect{}/cost{}）内。"
-                        "续写场景：用文本 resume 骨架（activate <卡> 换行 effect { resume 换行 %s ... }）"
-                        "或动态 entry（resume:true + entry）；否则改写为完整动作计划" % (op, op)),
+                        "如实写完整动作计划（activate <卡> 换行 effect { %s ... }）；结算中断后的续写只能用"
+                        "提交层动态 entry（同一模板 flow_file + resume:true + entry:'<定位器>'；flow 文件不写 resume，"
+                        "手写 resume 报 text_resume_dynamic_only）" % (op, op)),
                     "reason": ("结算提示步骤缺少外层动作/结算作用域；"
                                "文件头裸 select_card 式续写不再合法"),
                 })
@@ -1028,7 +1061,7 @@ def walk_settlement_scope_violations(doc):
     return out
 
 
-def prepare_doc_from_source(text, flow_id=None, resume=None, entry=None):
+def prepare_doc_from_source(text, flow_id=None, resume=None, entry=None, card_db=None):
     """Single source-preparation entry for compile/flow_work (RFC 3.4 matrix).
 
     Returns {doc, template_doc, resume_entry, line_map, annotation_lines,
@@ -1037,37 +1070,15 @@ def prepare_doc_from_source(text, flow_id=None, resume=None, entry=None):
     if not isinstance(text, str):
         raise FlowTextError("text_empty", "flow 源必须是字符串", reason="类型错误")
     if is_text_dsl(text):
-        res = parse_flow_text_with_map(text, flow_id=flow_id)
+        res = parse_flow_text_with_map(text, flow_id=flow_id, card_db=card_db)
         template_doc = res.doc
-        has_marker = bool(isinstance(template_doc, dict) and template_doc.get("resume"))
-        if has_marker:
-            if resume is not None and not isinstance(resume, bool):
-                raise FlowTextError("resume_invalid_type", "resume 必须是 true/false 布尔值",
-                                    reason="resume 类型错误")
-            if entry is not None and not isinstance(entry, str):
-                raise FlowTextError("entry_invalid_type", "entry 必须是字符串定位器",
-                                    reason="entry 类型错误")
-            if (resume is False) or (entry is not None):
-                sk = res.resume_skeleton or []
-                ln = int((sk[0].get("line") if sk and isinstance(sk[0], dict) else 1) or 1)
-                raise _resume_marker_conflict_error(resume, entry, ln, 1, text)
-            sk = [dict(x) for x in (res.resume_skeleton or []) if isinstance(x, dict)]
-            meta = {"mode": "in_file", "requested": bool(resume is True),
-                    "locator": None, "path": None, "line": None, "column": None,
-                    "op": None, "card": None, "occurrence": None,
-                    "skeleton": sk, "skeleton_depth": len(sk),
-                    "skeleton_display": "", "skeleton_verified": None,
-                    "skeleton_evidence": [], "verified": None, "evidence": [],
-                    "suffix_verified": None, "suffix_card_diff": None,
-                    "template_sha256": None, "instantiated_sha256": None,
-                    "path_map": [], "path_map_rev": {}}
-            return {"doc": template_doc, "template_doc": template_doc,
-                    "resume_entry": meta, "line_map": res.line_map,
-                    "annotation_lines": res.annotation_lines or [],
-                    "path_map": [], "format": "text"}
+        if isinstance(template_doc, dict) and template_doc.get("resume"):
+            # Defensive: the parser already rejects a bare resume statement.
+            raise resume_dynamic_only_error(1, 1, _snippet(text, 1))
         _validate_entry_params(resume, entry)
         if resume is True:
-            res2 = parse_flow_text_with_map(text, flow_id=flow_id, entry=entry)
+            res2 = parse_flow_text_with_map(text, flow_id=flow_id, entry=entry,
+                                            card_db=card_db)
             meta = dict(getattr(res2, "resume_entry", None) or {})
             return {"doc": res2.doc, "template_doc": template_doc,
                     "resume_entry": meta, "line_map": res2.line_map,
@@ -1093,30 +1104,11 @@ def prepare_doc_from_source(text, flow_id=None, resume=None, entry=None):
         raise FlowTextError("invalid_flow", "flow must be a JSON object", line=1, column=1,
                             snippet=_snippet(text, 1), reason="顶层必须是 JSON 对象")
     template_doc = copy.deepcopy(doc)
-    has_marker = doc.get("resume") is not None
-    if has_marker:
-        if resume is not None and not isinstance(resume, bool):
-            raise FlowTextError("resume_invalid_type", "resume 必须是 true/false 布尔值",
-                                reason="resume 类型错误")
-        if entry is not None and not isinstance(entry, str):
-            raise FlowTextError("entry_invalid_type", "entry 必须是字符串定位器",
-                                reason="entry 类型错误")
-        if (resume is False) or (entry is not None):
-            raise _resume_marker_conflict_error(resume, entry, 1, 1, None)
-        rm = doc.get("resume") if isinstance(doc.get("resume"), dict) else {}
-        sk = [dict(x) for x in (rm.get("skeleton") or []) if isinstance(x, dict)]
-        meta = {"mode": "in_file", "requested": bool(resume is True),
-                "locator": None, "path": None, "line": None, "column": None,
-                "op": None, "card": None, "occurrence": None,
-                "skeleton": sk, "skeleton_depth": len(sk),
-                "skeleton_display": "", "skeleton_verified": None,
-                "skeleton_evidence": [], "verified": None, "evidence": [],
-                "suffix_verified": None, "suffix_card_diff": None,
-                "template_sha256": None, "instantiated_sha256": None,
-                "path_map": [], "path_map_rev": {}}
-        return {"doc": copy.deepcopy(doc), "template_doc": template_doc,
-                "resume_entry": meta, "line_map": None,
-                "annotation_lines": [], "path_map": [], "format": "json"}
+    if doc.get("resume") is not None:
+        # Canonical/JSON resume metadata is rejected at compile/install: the
+        # old in-file resume channel let a continuation point be welded into a
+        # template.  Dynamic entry is the only continuation route.
+        raise resume_dynamic_only_error(1, 1, _snippet(text, 1), json_source=True)
     _validate_entry_params(resume, entry)
     if resume is True:
         inst, meta = flatten_entry_doc(template_doc, entry)
@@ -1131,7 +1123,7 @@ def prepare_doc_from_source(text, flow_id=None, resume=None, entry=None):
 
 
 class _Parser(object):
-    def __init__(self, text, flow_id=None, entry=None):
+    def __init__(self, text, flow_id=None, entry=None, card_db=None):
         self.src = _strip_bom(text)
         self.n = len(self.src)
         self.i = 0
@@ -1163,6 +1155,24 @@ class _Parser(object):
         # of the `return unknown` statement, recorded by _parse_steps so the
         # serializer can put it back inside the same effect{} scope.
         self._return_container = None
+        # 2027-01-01 header meta (@intent/@cards/... at the top of a 3.0 file).
+        self.card_db = card_db
+        self.header_meta = None
+        # 2027-01-01 spsummon_effect macro: resolution-scope kind stack.
+        # "effect" = action/chain effect{} (macro allowed), "cost" = cost{},
+        # "macro_body" = direct body of spsummon_effect (settlement/return steps
+        # not allowed there).  Control-flow blocks are transparent.
+        self._res_stack = []
+
+    def _push_res_scope(self, kind):
+        self._res_stack.append(kind)
+        self._res_scope += 1
+
+    def _pop_res_scope(self):
+        if self._res_stack:
+            self._res_stack.pop()
+        if self._res_scope > 0:
+            self._res_scope -= 1
 
     # ------------------------------------------------------------ positions
     def _loc(self, pos=None):
@@ -1197,9 +1207,9 @@ class _Parser(object):
             "%s 是结算提示步骤（引擎提问的选卡/是否/选项/位置/落位/声明），只能写在触发它的 "
             "activate/summon/spsummon/set_monster/set_spell/reposition/chain 等动作的 effect{}（cost 里的"
             "选卡写 cost{}），或这些块内的 if/while/branch 里；不能写在顶层语句序列或 phase 块的直接层。"
-            "正确写法：activate <卡名> 换行 effect { %s }。若是效果结算中断后的续写：保留外层骨架，"
-            "在 effect{} 当前退出点写裸 resume 再写续写步骤（activate <卡名> 换行 effect { resume 换行 %s }），"
-            "或用动态 entry（resume:true + entry 指向模板中能回答当前提示的步骤）。" % (op, op, op),
+            "正确写法：activate <卡名> 换行 effect { %s }。若是效果结算中断后的续写：flow 文件不写 resume"
+            "（手写 resume 已停用，报 text_resume_dynamic_only）；用提交层动态 entry（flow_file 指同一模板/库 ref + "
+            "resume:true + entry 指向模板中能回答当前提示的步骤），或如实写完整动作计划。" % (op, op),
             pos,
             "结算提示步骤缺少外层动作/结算作用域（应写在 action/chain 的 cost{}/effect{} 内）")
 
@@ -1212,7 +1222,8 @@ class _Parser(object):
             "return unknown 只能写在产生未知的行动的 effect{}（或 cost{}）块内，并作为该块最后一条"
             "可执行语句；不能写在文件顶层、phase 块、chain 块直接层或动作头之外。"
             "正确写法：activate <卡名> 换行 effect { ... 换行 return unknown }。"
-            "若是结算中断续写：在 effect{} 退出点写裸 resume 再写续写步骤，不要用顶层 return unknown 结束文件。",
+            "若是结算中断续写：用提交层动态 entry（resume:true + entry；flow 文件不写 resume），"
+            "不要用顶层 return unknown 结束文件，也不要在文件里手写 resume。",
             pos,
             "return unknown 缺少外层结算作用域（应写在产生未知的行动 effect{}/cost{} 内）")
 
@@ -1606,7 +1617,7 @@ class _Parser(object):
             self._err("text_unsupported_version",
                       "不支持的文本 flow 版本 ygo-flow-text/%s（只支持 3 / 3.0 裸正文；"
                       "旧的带声明写法 2 / 2.0、steps 包裹、顶层 resume {}、when/require 已移除）" % ver,
-                      off, "删掉声明外壳，直接写执行语句，续写用裸 resume 关键字")
+                      off, "删掉声明外壳，直接写执行语句；续写用提交 JSON 的 resume:true+entry（flow 文件不写 resume）")
         # the version marker is a header, not an annotation comment
         end = self.src.find("\n", lead)
         self.i = self.n if end < 0 else end + 1
@@ -1688,6 +1699,7 @@ class _Parser(object):
         # 3.0 only: bare executable body; the legacy declaration shell / steps
         # wrapper / top-level resume {} / when/require are intentionally gone.
         self._check_version()
+        self._parse_header_meta()
         self._bare = True
         self._parse_bare()
         # bare `resume` entry marker: flatten the tree after the marker into the
@@ -1746,6 +1758,177 @@ class _Parser(object):
         return self.doc
 
     # ------------------------------------------------------ v3.0 bare body
+    def _header_cards(self, raw, pos):
+        """Split @cards into card ids (numeric) / names (deferred resolution)."""
+        out = []
+        for tok in re.split(r"[,，]", raw or ""):
+            tok = tok.strip()
+            if not tok or tok == "-":
+                continue
+            if re.fullmatch(r"[0-9]+", tok):
+                out.append(int(tok))
+                continue
+            if self.card_db is not None:
+                try:
+                    hits = None
+                    if hasattr(self.card_db, "by_name_all"):
+                        hits = self.card_db.by_name_all(tok)
+                    if hits is None:
+                        info = self.card_db.by_name(tok)
+                        hits = ([info] if info else [])
+                except Exception:
+                    hits = []
+                if not hits:
+                    self._err("text_meta_card_unknown",
+                              "@cards 卡名解析失败：%r 不在 cards.cdb 中（写卡号或正确卡名；"
+                              "line 可写 @cards: -）" % tok, pos,
+                              "头注释 @cards 卡名无法解析（防过滤悄悄失效）")
+                if len(hits) > 1:
+                    self._err("text_meta_card_ambiguous",
+                              "@cards 卡名有歧义：%r 匹配 %d 张卡，请改写成卡号" % (tok, len(hits)),
+                              pos, "头注释 @cards 卡名歧义")
+                info = hits[0] if isinstance(hits[0], dict) else {}
+                if info.get("id") is None:
+                    self._err("text_meta_card_unknown",
+                              "@cards 卡名解析失败：%r 无卡号" % tok, pos,
+                              "头注释 @cards 卡名无法解析")
+                out.append(int(info.get("id")))
+            else:
+                out.append(tok)
+        return out
+
+    def _parse_header_meta(self):
+        """Consume the leading document-comment block when it carries meta.
+
+        2027-01-01 T1: every line is `# @key: value`; header meta is optional
+        (user ruling: at duel time a flow may be untagged and still usable).
+        Only an explicit metadata line turns the leading block into a header;
+        plain leading comments keep their legacy annotation behaviour.  @note
+        lines stay in the normal annotation channel.
+        """
+        src = self.src
+        n = self.n
+        save_i = self.i
+        i = self.i
+        block = []
+        # collect the first contiguous block of blank lines / comment-only lines
+        while i < n:
+            line_start = i
+            j = src.find("\n", i)
+            line_end = n if j < 0 else j
+            raw = src[line_start:line_end].rstrip("\r")
+            stripped = raw.lstrip(" \t")
+            if stripped.startswith("#"):
+                indent = len(raw) - len(stripped)
+                body = stripped[1:]
+                if body.startswith(" ") or body.startswith("\t"):
+                    body = body[1:]
+                block.append((line_start + indent, line_start, body, line_end,
+                              (line_end + 1) if j >= 0 else n))
+                i = (line_end + 1) if j >= 0 else n
+                continue
+            if stripped == "":
+                i = (line_end + 1) if j >= 0 else n
+                continue
+            break
+        meta_lines = []
+        for _pos, line_start, body, _le, _next in block:
+            m = _HEADER_META_RE.match(body.strip())
+            if m and m.group(1) != "note":
+                meta_lines.append((_pos, line_start, body.strip(), m))
+        if not meta_lines:
+            self.i = save_i
+            return
+        # This leading block IS the document header: consume all its comment
+        # lines (plain comments inside a header block are not annotations).
+        end_i = save_i
+        meta = {}
+        seen = {}
+        for pos, line_start, body, _le, next_i in block:
+            end_i = max(end_i, next_i)
+            sbody = body.strip()
+            if sbody.startswith("@note:"):
+                line, col = self._loc(pos)
+                self.comments.append({"pos": pos, "line": line, "col": col,
+                                      "text": sbody})
+                continue
+            m = _HEADER_META_RE.match(sbody)
+            if not m:
+                continue
+            key = m.group(1)
+            val = m.group(2).strip()
+            line, col = self._loc(pos)
+            if key not in HEADER_META_KEYS:
+                self._err("text_meta_unknown_key",
+                          "@%s 不是允许的头注释 key；允许集合：%s（@note 仍作普通注释）"
+                          % (key, ", ".join("@" + k for k in HEADER_META_KEYS)),
+                          pos, "头注释 key 未知")
+            if key in seen:
+                self._err("text_meta_duplicate_key",
+                          "@%s 在文件头重复出现（首次在第 %d 行）" % (key, seen[key]), pos,
+                          "头注释重复 key")
+            seen[key] = line
+            if val == "":
+                self._err("text_meta_empty_value", "@%s 的值为空" % key, pos,
+                          "头注释空值")
+            if key == "cards":
+                cards = self._header_cards(val, pos)
+                if len(cards) > 24:
+                    self._err("text_meta_cards_too_many",
+                              "@cards 最多 24 张卡（当前 %d）" % len(cards), pos,
+                              "头注释关联卡过多")
+                meta[key] = cards
+            elif key == "when":
+                try:
+                    wv = json.loads(val)
+                except Exception as exc:
+                    self._err("text_meta_when_invalid",
+                              "@when 必须是 JSON 对象（现有 flow.when 条件语法）：%s"
+                              % str(exc)[:120], pos, "头注释 @when JSON 解析失败")
+                if not isinstance(wv, dict):
+                    self._err("text_meta_when_invalid",
+                              "@when 必须是 JSON 对象（例如 {\"phase_in\":[\"Main1\"]}）",
+                              pos, "头注释 @when 必须是对象")
+                meta[key] = wv
+            elif key == "kind":
+                if val not in FLOW_META_KINDS:
+                    self._err("text_meta_kind_invalid",
+                              "@kind 非法：%r；允许：%s（card_template=单卡模板，line=多步线，"
+                              "response=响应模板）" % (val, " | ".join(FLOW_META_KINDS)),
+                              pos, "头注释 @kind 非法")
+                meta[key] = val
+            elif key == "intent":
+                if len(val) > 400:
+                    self._err("text_meta_too_long", "@intent 最多 400 字", pos,
+                              "头注释 @intent 过长")
+                meta[key] = val.replace("\r", " ").replace("\n", " ").strip()
+            elif key == "requires":
+                if len(val) > 600:
+                    self._err("text_meta_too_long", "@requires 最多 600 字", pos,
+                              "头注释 @requires 过长")
+                meta[key] = val.replace("\r", " ").replace("\n", " ").strip()
+            elif key == "axis":
+                if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", val):
+                    self._err("text_meta_axis_invalid",
+                              "@axis 值非法：%r（小写字母/数字/._-，如 sky-striker）" % val,
+                              pos, "头注释 @axis 非法")
+                meta[key] = val
+            self.line_map["meta." + key] = (line, col)
+        # Required fields for a declared header (a present header must be
+        # complete; flows with no header at all remain valid legacy/untagged).
+        missing = [k for k in ("intent", "kind", "requires") if not meta.get(k)]
+        if not meta.get("cards") and meta.get("kind") in ("card_template", "response"):
+            missing.append("cards")
+        if missing:
+            self._err("text_meta_required",
+                      "flow 头注释缺少必填项：%s（写全 @intent/@cards/@kind/@requires；"
+                      "完全不用头注释的 flow 仍可编译=untagged）" % ", ".join("@" + x for x in missing),
+                      meta_lines[0][0], "头注释必填项缺失")
+        first_line, first_col = self._loc(meta_lines[0][0])
+        self.line_map["meta"] = (first_line, first_col)
+        self.header_meta = meta
+        self.i = end_i
+
     def _auto_flow_id(self):
         payload = {"steps": self.doc.get("steps"), "auto": self.doc.get("auto")}
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -1764,6 +1947,8 @@ class _Parser(object):
     def _parse_bare(self):
         """v3.0: optional auto block, then bare statements until EOF."""
         self.doc = {"schema": SCHEMA, "text_form": "bare"}
+        if isinstance(self.header_meta, dict) and self.header_meta:
+            self.doc["meta"] = self.header_meta
         # register the body container before leading comments are collected so
         # a comment before the first statement targets that statement (not the
         # container).
@@ -1848,19 +2033,13 @@ class _Parser(object):
             self.i, self._capture = save_i, save_cap
 
     def _parse_bare_resume_marker(self, path, parent, start, container_end, follow, tail_base):
-        """Parse a bare `resume` at the start of a block tail and every statement
-        after it inside the same block.  Returns the extended follow list."""
-        self._skip_inline()
-        self._read_ident()
-        marker = {"op": "__resume__"}
-        self._add_node(path, parent, start)
-        self._register_step(path, marker)
-        self._end_statement()
-        self._finish_node(path)
-        follow.append(marker)
-        rest = self._parse_steps(tail_base, parent, len(follow))
-        follow.extend(rest)
-        return follow
+        """Hand-written bare `resume` is rejected (2027-01-01 user ruling).
+
+        The old in-place resume marker welded a continuation point into the
+        flow file, so the template could not be reused.  Continuation is only
+        submission-time dynamic entry (resume:true + entry)."""
+        self._err("text_resume_dynamic_only", _RESUME_DYNAMIC_ONLY_MSG, start,
+                  _RESUME_DYNAMIC_ONLY_REASON)
 
     def _resolve_nested_resume(self):
         """v3.0 bare `resume` entry marker (delegates to apply_resume_flatten)."""
@@ -2241,11 +2420,11 @@ class _Parser(object):
                 self._err("text_syntax", "cost 之后必须跟 { ... } 块")
             self.i += 1
             self._pending_container = "%s.follow" % path
-            self._res_scope += 1
+            self._push_res_scope("cost")
             try:
                 cost = self._parse_steps("%s.follow" % path, path, len(follow))
             finally:
-                self._res_scope -= 1
+                self._pop_res_scope()
             self._expect_close_brace()
             follow.extend(cost)
             self._consume_flat_places(path, follow, path)
@@ -2281,11 +2460,11 @@ class _Parser(object):
                 self._err("text_syntax", "effect 之后必须跟 { ... } 块")
             self.i += 1
             base = len(follow)
-            self._res_scope += 1
+            self._push_res_scope("effect")
             try:
                 effect_steps = self._parse_steps("%s.follow" % path, path, base)
             finally:
-                self._res_scope -= 1
+                self._pop_res_scope()
             self._expect_close_brace()
             effect_present = bool(effect_steps)
             # effect with only comments/return is auto-only (no decision steps)
@@ -2492,8 +2671,8 @@ class _Parser(object):
                     while _j < self.n and self.src[_j] in " \t\r":
                         _j += 1
                     if _j < self.n and self.src[_j] == "{":
-                        self._err("text_syntax", "resume 现在是裸关键字（不带 {}），标记续写执行起点",
-                                  self.i)
+                        self._err("text_resume_dynamic_only", _RESUME_DYNAMIC_ONLY_MSG,
+                                  self.i, _RESUME_DYNAMIC_ONLY_REASON)
                 self.i = _save_r
             rs = self._peek_bare_resume()
             if rs is None:
@@ -2515,11 +2694,11 @@ class _Parser(object):
                 if self._peek() != "{":
                     self._err("text_syntax", "cost 之后必须跟 { ... } 块")
                 self.i += 1
-                self._res_scope += 1
+                self._push_res_scope("cost")
                 try:
                     cost = self._parse_steps("%s.follow" % path, path, len(follow))
                 finally:
-                    self._res_scope -= 1
+                    self._pop_res_scope()
                 self._expect_close_brace()
                 follow.extend(cost)
                 self._consume_flat_places(path, follow, path)
@@ -2556,11 +2735,11 @@ class _Parser(object):
                             self._err("text_syntax", "effect 之后必须跟 { ... } 块")
                         self.i += 1
                         base = len(follow)
-                        self._res_scope += 1
+                        self._push_res_scope("effect")
                         try:
                             effect_steps = self._parse_steps("%s.follow" % path, path, base)
                         finally:
-                            self._res_scope -= 1
+                            self._pop_res_scope()
                         self._expect_close_brace()
                         follow.extend(effect_steps)
                         self._consume_flat_places(path, follow, path)
@@ -2631,11 +2810,11 @@ class _Parser(object):
                 self._err("text_syntax", "cost 之后必须跟 { ... } 块")
             self.i += 1
             self._plan_depth += 1
-            self._res_scope += 1
+            self._push_res_scope("cost")
             try:
                 plan_cost = self._parse_steps("%s.opponent_plan.cost" % path, path, 0)
             finally:
-                self._res_scope -= 1
+                self._pop_res_scope()
                 self._plan_depth -= 1
             self._expect_close_brace()
         # chain slot: our executable response or nested opponent action
@@ -2661,11 +2840,11 @@ class _Parser(object):
                 self._err("text_syntax", "effect 之后必须跟 { ... } 块")
             self.i += 1
             self._plan_depth += 1
-            self._res_scope += 1
+            self._push_res_scope("effect")
             try:
                 plan_effect = self._parse_steps("%s.opponent_plan.effect" % path, path, 0)
             finally:
-                self._res_scope -= 1
+                self._pop_res_scope()
                 self._plan_depth -= 1
             self._expect_close_brace()
         self._skip_separators()
@@ -2834,9 +3013,171 @@ class _Parser(object):
         self._finish_node(path)
         return step
 
+    def _parse_our_spsummon_effect(self, path, parent, start):
+        """`spsummon_effect <card-ref> { body }` declaration macro (2027-01-01)."""
+        self._add_node(path, parent, start)
+        step = {"op": "spsummon_effect"}
+        pos_used = False
+        while True:
+            self._skip_inline()
+            if self.i >= self.n or self.src[self.i] in "{\n;}":
+                break
+            save = self.i
+            _m = re.match(r"[A-Za-z_][A-Za-z0-9_]*[ \t]*=", self.src[self.i:self.i + 64])
+            if _m:
+                w = self._read_ident()
+                _cap = self._capture
+                self._capture = False
+                self._skip_inline()
+                self._capture = _cap
+                if self._peek() == "=":
+                    self.i += 1
+                    self._skip_inline()
+                    if w == "place":
+                        self._err("text_spsummon_effect_place_param_removed",
+                                  "spsummon_effect 不接受 place=... 参数；落位写成块内普通 place 步骤："
+                                  "spsummon_effect <卡> { place 5 } 或 place zone=monster column=5", save,
+                                  "spsummon_effect 落位写在块内，不是头部参数")
+                    if w in ("card", "card_id"):
+                        if w in step:
+                            self._err("text_duplicate_field", "字段 %s 重复" % w, save)
+                        val = self._parse_value(False)
+                        if w == "card_id":
+                            if isinstance(val, bool) or not isinstance(val, int):
+                                self._err("text_spsummon_effect_card_invalid",
+                                          "spsummon_effect 的 card_id 必须是整数卡号", save)
+                        elif not isinstance(val, str) or not val.strip():
+                            self._err("text_spsummon_effect_card_invalid",
+                                      "spsummon_effect 的 card 必须是完整卡名字符串（不是列表/通配）", save)
+                        step[w] = val
+                        continue
+                    if w in ("names", "name_contains", "text_contains", "any", "when"):
+                        self._err("text_spsummon_effect_card_invalid",
+                                  "spsummon_effect 必须带具体卡 id/卡名（位置参数或 card=/card_id=），"
+                                  "不接受 %s= 的通配/列表/条件写法；宏是“写声明时选择已蕴含”，"
+                                  "不知道召谁/要按条件选卡请退回普通 select_card 写法" % w, save)
+                    self._err("text_spsummon_effect_bad_field",
+                              "spsummon_effect 只接受卡指称（位置参数或 card=/card_id=）；"
+                              "不接受 %s= 参数（落位写块内 place 步骤）" % w, save)
+                self.i = save
+            if pos_used:
+                self._err("text_spsummon_effect_bad_field",
+                          "spsummon_effect 只接受一个卡指称（位置参数或 card=/card_id=）", save)
+            # Positional card ref: quoted name / integer id / bare token.  A bare
+            # card name may contain '=' (e.g. 闪刀姬=零露): read the raw token up
+            # to whitespace / '{' instead of stopping at '='.
+            _c = self._peek()
+            if _c == "\"":
+                val = self._parse_value(False)
+                if isinstance(val, bool) or not isinstance(val, str) or not val.strip():
+                    self._err("text_spsummon_effect_card_invalid",
+                              "spsummon_effect 的卡名必须是非空字符串（不能是列表/通配）", save)
+            else:
+                _j = self.i
+                while _j < self.n and self.src[_j] not in " \t\r\n{;":
+                    _j += 1
+                _raw = self.src[self.i:_j]
+                self.i = _j
+                if not _raw:
+                    self._err("text_spsummon_effect_card_invalid",
+                              "spsummon_effect 的卡指称不能为空", save)
+                if _raw.startswith("["):
+                    self._err("text_spsummon_effect_card_invalid",
+                              "spsummon_effect 必须写单张具体卡（整数卡号/完整卡名），不能写列表/通配；"
+                              "泛用选卡请退回普通 select_card 写法", save)
+                if re.fullmatch(r"-?[0-9]+", _raw):
+                    val = int(_raw)
+                else:
+                    val = _raw
+            if isinstance(val, bool) or not isinstance(val, (str, int)):
+                self._err("text_spsummon_effect_card_invalid",
+                          "spsummon_effect 的卡指称必须是整数卡号或完整卡名（不能是列表/通配）；收到 %r" % (val,), save)
+            if isinstance(val, str) and not val.strip():
+                self._err("text_spsummon_effect_card_invalid",
+                          "spsummon_effect 的卡名不能为空", save)
+            step["card" if isinstance(val, str) else "card_id"] = val
+            pos_used = True
+        if "card" not in step and "card_id" not in step:
+            self._err("text_spsummon_missing_card",
+                      "spsummon_effect 缺少卡指称：写 spsummon_effect <整数卡号|完整卡名> { ... }"
+                      "（或 card_id=<整数>/card=\"<卡名>\"）；不知道召谁时用普通 select_card 写法", start)
+        self._skip_inline()
+        if self._peek() != "{":
+            self._err("text_spsummon_effect_missing_body",
+                      "spsummon_effect 之后必须跟 { ... } 块；空块 {} = 不发动可选登场诱发"
+                      "（要发动写 chain <被召唤卡> { effect { ... } }）", self.i)
+        self.i += 1
+        self._push_res_scope("macro_body")
+        follow = []
+        try:
+            while True:
+                self._skip_separators()
+                if self.i >= self.n:
+                    self._err("text_unbalanced", "spsummon_effect 块缺少 }", self.i)
+                if self.src[self.i] == "}":
+                    break
+                jpath = "%s.follow[%d]" % (path, len(follow))
+                self._parse_macro_body_stmt(jpath, path, follow)
+        finally:
+            self._pop_res_scope()
+        _place_nodes = []
+        _has_pass = False
+        _has_trig = False
+        for _j, _s in enumerate(follow):
+            if not isinstance(_s, dict):
+                continue
+            _op = _s.get("op")
+            if _op == "place":
+                _place_nodes.append(self.nodes.get("%s.follow[%d]" % (path, _j), {}).get("start"))
+            elif _op == "chain_pass":
+                _has_pass = True
+            elif _op in ("chain", "effect_yes", "effect_no"):
+                _has_trig = True
+        if len(_place_nodes) > 1:
+            self._err("text_spsummon_effect_place_duplicate",
+                      "spsummon_effect 块内只能写一条 place 落位步骤（落位是声明，不是多次断言）",
+                      _place_nodes[1], "spsummon_effect 块内 place 落位重复")
+        if _has_pass and _has_trig:
+            self._err("text_spsummon_effect_contradiction",
+                      "pass 表示不发动全部可选登场诱发，不能与 chain/effect_yes/effect_no 同写；"
+                      "要发动就别写 pass（显式 effect_no 也不能与 pass 同写）", start,
+                      "spsummon_effect 块内 pass 与发动声明矛盾")
+        self.i += 1
+        if follow:
+            step["follow"] = follow
+        self._register_step(path, step)
+        self._finish_node(path)
+        return step
+
+    def _parse_macro_body_stmt(self, path, parent, follow):
+        """One top-level statement of a spsummon_effect body (place/pass/effect_*/chain)."""
+        self._skip_inline()
+        start = self.i
+        word = self._read_ident()
+        if word in ("place", "effect_yes", "effect_no", "pass", "chain_pass"):
+            # _parse_plain_step expects the op word to be already consumed.
+            st = self._parse_plain_step(path, parent, start, word)
+            follow.append(st)
+            return
+        if word == "chain":
+            self.i = start
+            st = self._parse_our_chain(path, parent, start)
+            follow.append(st)
+            return
+        self._err("text_spsummon_effect_scope_denied",
+                  "spsummon_effect 块顶只允许 place / pass / effect_yes / effect_no / "
+                  "chain <被召唤卡> { effect { ... } }；%r 应写在 chain 的 effect{} 内"
+                  "（被召唤卡触发结算步骤），或写在外层 effect 的宏之外（特召源自己的步骤）" % word,
+                  start, "spsummon_effect 块内语句超出被召唤卡登场触发窗口")
+
     def _parse_return_stmt(self):
         if self._plan_depth > 0:
             self._err("text_syntax", "opp 的假设块（cost/effect）内不允许 return unknown")
+        if self._res_stack and self._res_stack[-1] == "macro_body":
+            self._err("text_spsummon_effect_scope_denied",
+                      "spsummon_effect 块顶不能写 return unknown；未知截断只能写在 chain 的 effect{} 内"
+                      "（作为该块最后一条语句）", self.i,
+                      "return unknown 只能写在产生未知的 chain effect{} 内")
         if self._res_scope <= 0:
             self._return_scope_error(self.i)
         self._consume_word("return")
@@ -2952,6 +3293,18 @@ class _Parser(object):
         self._skip_inline()
         start = self.i
         word = self._read_ident()
+        if word == "spsummon_effect":
+            # 2027-01-01 declaration macro: only inside an action/chain effect{}
+            # (control-flow blocks inside it are transparent; nested macros live
+            # in the chain effect{}).
+            if self._plan_depth > 0 or not self._res_stack or self._res_stack[-1] != "effect":
+                self._err("text_spsummon_effect_scope_denied",
+                          "spsummon_effect 只能写在触发效果特殊召唤的 activate/chain 的 effect{} 内"
+                          "（含其中 if/while/branch 子块，或 chain effect 内的嵌套）；"
+                          "不能写在顶层/phase 直接层/cost{}/opp 假设块，也不能直接写在另一个 "
+                          "spsummon_effect 的块顶（嵌套请写进其 chain 的 effect{}）", start,
+                          "spsummon_effect 缺少外层 activate/chain effect{} 作用域")
+            return self._parse_our_spsummon_effect(path, parent, start)
         if word == "return":
             self.i = start
             self._parse_return_stmt()
@@ -3006,18 +3359,12 @@ class _Parser(object):
         if word in ("else", "case"):
             self._err("text_bad_block", "%r 只能出现在 if/branch 块内" % word, start)
         if word == "resume":
-            self._skip_inline()
-            if self._peek() == "{":
-                self._err("text_syntax", "resume 现在是裸关键字（不带 {}），标记续写执行起点；"
-                          "请在退出点位置单独写一行 resume（不要加花括号）", start)
-            if self._plan_depth > 0:
-                self._err("text_syntax", "opp 的假设块（cost/effect）内不允许 resume", start)
-            step = {"op": "__resume__"}
-            self._add_node(path, parent, start)
-            self._register_step(path, step)
-            self._end_statement()
-            self._finish_node(path)
-            return step
+            # 2027-01-01 user ruling: hand-written resume is banned in flow
+            # files (bare `resume` or legacy `resume { }`), both top-level and
+            # inside action/phase/chain blocks.  Dynamic entry is the only
+            # continuation channel.
+            self._err("text_resume_dynamic_only", _RESUME_DYNAMIC_ONLY_MSG, start,
+                      _RESUME_DYNAMIC_ONLY_REASON)
         if self._bare and word in _LEGACY_TOP_WORDS and word != "raw":
             self._skip_inline()
             if self._peek() in ":{" or word in ("when", "require"):
@@ -3834,6 +4181,7 @@ class _Serializer(object):
     def render(self):
         doc = self.doc
         lines = ["# " + LEGACY_TEXT_VERSION]
+        lines.extend(_header_meta_lines(doc.get("meta")))
         order = ["schema", "id", "deck", "description", "when", "require", "auto",
                  "response", "phase_policy", "resolution_fallback", "steps"]
         keys = [k for k in order if k in doc] + [k for k in doc if k not in order]
@@ -4098,6 +4446,9 @@ class _Serializer(object):
         """ygo-flow-text/3.0: bare executable body, no declaration shell."""
         doc = self.doc
         lines = ["# " + TEXT_VERSION]
+        # 2027-01-01 T1: header document comments (doc.meta) render before auto
+        # so flow_to_text parse round-trips meta with the same canonical doc.
+        lines.extend(_header_meta_lines(doc.get("meta")))
         auto = doc.get("auto")
         if isinstance(auto, dict) and auto:
             block = self._render_auto("auto", auto)
@@ -4115,6 +4466,39 @@ class _Serializer(object):
         # `return unknown` is emitted by _emit_children inside its effect block
         # (2027-01-01 scope syntax); nothing is appended at the top level.
         return "\n".join(lines) + "\n"
+
+
+def _header_meta_lines(meta):
+    """Serialize doc.meta \u2192 `# @key: value` header lines (T1)."""
+    if not isinstance(meta, dict) or not meta:
+        return []
+    out = []
+    # 2027-01-01 (ygo-injection-impl follow-up): only HEADER_META_KEYS have a
+    # text header surface; JSON-only meta fields must not be emitted as @key
+    # comments (the parser would reject them on round-trip).
+    keys = [k for k in HEADER_META_KEYS if k in meta]
+    for key in keys:
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        val = meta.get(key)
+        if key == "cards":
+            if isinstance(val, (list, tuple)):
+                val = ", ".join(str(x) for x in val if x not in (None, ""))
+            else:
+                val = str(val if val is not None else "")
+            if not val:
+                val = "-"
+        elif key == "when":
+            if val in (None, "", {}):
+                continue
+            try:
+                val = json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+            except Exception:
+                val = str(val)
+        else:
+            val = str(val if val is not None else "").replace("\r", " ").replace("\n", " ")
+        out.append("# @%s: %s" % (key, val))
+    return out
 
 
 def flow_to_text(doc):
@@ -4146,17 +4530,18 @@ def text_version_of(text):
         return TEXT_VERSION
 
 
-def parse_flow_text_with_map(text, flow_id=None, entry=None):
+def parse_flow_text_with_map(text, flow_id=None, entry=None, card_db=None):
     if not isinstance(text, str):
         raise FlowTextError("text_empty", "文本 flow 必须是字符串", 1, 1, "", "类型错误")
-    p = _Parser(text, flow_id=flow_id, entry=entry)
+    p = _Parser(text, flow_id=flow_id, entry=entry, card_db=card_db)
     doc = p.parse()
     return ParseResult(doc, p.line_map, p.annotation_lines, p.resume_skeleton,
                        getattr(p, "_resume_entry_meta", None))
 
 
-def parse_flow_text(text, flow_id=None, entry=None):
-    return parse_flow_text_with_map(text, flow_id=flow_id, entry=entry).doc
+def parse_flow_text(text, flow_id=None, entry=None, card_db=None):
+    return parse_flow_text_with_map(text, flow_id=flow_id, entry=entry,
+                                    card_db=card_db).doc
 
 
 def text_index(text):

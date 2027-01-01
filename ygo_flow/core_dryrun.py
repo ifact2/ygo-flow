@@ -890,7 +890,7 @@ def build_context(snap, disruptions=None):
 
 def dryrun_flow(settings, snap, flow, hypotheses=None, disruptions=None, timeout=None,
                 flow_text=None, default_overrides=None, track_defaults=False,
-                recent_decisions=None, runtime_options=None):
+                recent_decisions=None, runtime_options=None, optimistic_unknown=None):
     """POST /dryrun.  Raises DryrunUnavailable on transport/timeout.
 
     flow_text is the raw JSON source the flow was parsed from (when known); it
@@ -924,7 +924,12 @@ def dryrun_flow(settings, snap, flow, hypotheses=None, disruptions=None, timeout
     # 2026-12-31: unknown-information optimism is the agent dryrun default.
     # It is labelled in the result (optimistic_unknown/assumptions), never
     # presented as a deterministic proof.
-    if bool(getattr(settings, "core_dryrun_optimistic_unknown", True)):
+    # 2027-01-01 spsummon_effect macro: engine-guided expansion runs each
+    # candidate in CONSERVATIVE mode (optimistic_unknown=False) so a macro can
+    # never be accepted on an optimistic assumption.  None keeps the setting.
+    _opt_mode = (bool(getattr(settings, "core_dryrun_optimistic_unknown", True))
+                 if optimistic_unknown is None else bool(optimistic_unknown))
+    if _opt_mode:
         _opts["optimistic_unknown"] = True
     if default_overrides is not None:
         _opts["default_overrides"] = [dict(x) for x in default_overrides
@@ -998,7 +1003,8 @@ def _dryrun_result_ok(result):
 def check_flow(settings, se, flow, hypotheses=None, disruptions=None, flow_text=None,
                default_candidates=None, recent_decisions=None,
                max_default_events=None, max_default_attempts=None,
-               default_budget_seconds=None, runtime_options=None):
+               default_budget_seconds=None, runtime_options=None, snap=None,
+               optimistic_unknown=None):
     """One L2 dry-run attempt for a candidate flow.
 
     Returns a dict and never raises:
@@ -1048,11 +1054,16 @@ def check_flow(settings, se, flow, hypotheses=None, disruptions=None, flow_text=
         out["degraded"] = "no_room_or_name"
         return out
     out["attempted"] = True
-    try:
-        snap = fetch_snapshot(settings, room, name)
-    except DryrunUnavailable as exc:
-        out["degraded"] = str(exc)[:140]
-        return out
+    if isinstance(snap, dict) and snap.get("snapshot_b64"):
+        # 2027-01-01 spsummon_effect macro: reuse ONE caller-supplied snapshot
+        # for every candidate attempt (no refetch, no state drift).
+        out["snapshot_reused"] = True
+    else:
+        try:
+            snap = fetch_snapshot(settings, room, name)
+        except DryrunUnavailable as exc:
+            out["degraded"] = str(exc)[:140]
+            return out
     out["snapshot_ms"] = snap.get("_snapshot_ms")
     out["snapshot"] = snapshot_meta(snap)
     if disruptions is None:
@@ -1080,7 +1091,8 @@ def check_flow(settings, se, flow, hypotheses=None, disruptions=None, flow_text=
                            disruptions=_dis, flow_text=flow_text,
                            default_overrides=(overrides if chain_on else None),
                            track_defaults=track, recent_decisions=_recent,
-                           runtime_options=runtime_options)
+                           runtime_options=runtime_options,
+                           optimistic_unknown=optimistic_unknown)
 
     try:
         result = _run([], chain_on)
@@ -1352,6 +1364,18 @@ def public_issue(it, limit=300):
         return {"code": "issue", "message": str(it)[:limit]}
     out = {"code": str(it.get("code") or it.get("reason") or "issue")[:80],
            "message": str(it.get("message") or "")[:limit]}
+    # 2027-01-01 runtime/推演 error line precision: keep the source location
+    # (line/column/snippet/reason) when an issue was already annotated by
+    # flow_compile/flow_locate, so compact()/dryrun summaries do not silently
+    # drop the line back to just step/path.
+    if it.get("line") is not None:
+        out["line"] = it.get("line")
+    if it.get("column") is not None:
+        out["column"] = it.get("column")
+    if it.get("snippet"):
+        out["snippet"] = str(it.get("snippet"))[:limit]
+    if it.get("reason"):
+        out["reason"] = str(it.get("reason"))[:limit]
     if it.get("step") is not None:
         out["step"] = it.get("step")
     if it.get("path"):

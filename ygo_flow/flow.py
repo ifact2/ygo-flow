@@ -32,6 +32,10 @@ import sqlite3
 from . import policy as policy_engine
 
 SCHEMA = "ygo-flow/1"
+FLOW_META_SCHEMA = "ygo-flow-meta/1"
+FLOW_META_KINDS = ("card_template", "line", "response")
+FLOW_META_KEYS = ("schema", "intent", "cards", "kind", "requires", "axis",
+                  "when", "slots", "generated", "generated_at", "source")
 MAX_STEPS = 120
 MAX_DEPTH = 8
 MAX_LOOP = 20
@@ -80,6 +84,11 @@ PRIMITIVE_OPS = set([
     # 2027-01-01 phase anchor: `phase <name> { ... }` / `opp phase <name> { ... }`.
     "phase",
 ])
+
+# 2027-01-01 spsummon_effect declaration macro: a COMPILE-TIME temporary node.
+# It is expanded by flow_macro before validate/dryrun/install; the macro op must
+# never reach the runtime / validator / library (fail-closed).
+MACRO_OPS = frozenset(("spsummon_effect",))
 
 # 2027-01-01 phase-anchor primitive.  Logical anchor names are the six phase
 # groups; obs.phase (WindBot Duel.Phase.ToString() / fork phaseNameOf) uses
@@ -282,10 +291,10 @@ LLM_FLOW_HINT = (
     "【flow 文件提交协议·3.0 文本】禁止在回答里内联 flow 文档：先用 flow_tool write 把 3.0 文本写入本局沙箱 "
     "data/flow_work/<sid>/<path>.flow；compile 通过后最终 JSON 附 \"flow_file\":\"<沙箱相对路径 .flow>\"（flow_path 别名；.json 文件仍可兼容输入）。"
     "【choice 可省·2027-01-01】flow-required 终稿的 choice 可省略：省略=自动从 flow 的可执行入口推导当前回答"
-    "（普通 flow 取第一步；phase 锚定取锚内首步；resume 取 resume 后第一条可执行步骤；按当前 prompt/offers 映射，推导失败带行号报错）；"
+    "（普通 flow 取第一步；phase 锚定取锚内首步；动态 entry 取展平后缀的第一条可执行步骤；按当前 prompt/offers 映射，推导失败带行号报错）；"
     "写了=显式断言，必须与 flow 入口完全一致（不一致带行号报错）。非 flow 的应急单步仍必须写 choice。"
-    "【书写层·3.0】文件直接写执行语句（activate/summon/set_monster/set_spell/reposition/select_card/effect_yes|no/option/position/place/chain/chain_pass/assert/announce/attack/battle/mp2/end_battle/end/if/while/branch/return unknown/裸 resume）。"
-    "不要写 schema/id/deck/description/when/require，不要 steps { } 包裹，不要 repeat/note=，不要顶层 resume { }——这些已移除（写了带行号报错）。"
+    "【书写层·3.0】文件直接写执行语句（activate/summon/set_monster/set_spell/reposition/select_card/effect_yes|no/option/position/place/chain/chain_pass/assert/announce/attack/battle/mp2/end_battle/end/if/while/branch/return unknown）。"
+    "不要写 schema/id/deck/description/when/require，不要 steps { } 包裹，不要 repeat/note=。flow 文件是纯计划模板，不能写 resume（裸 resume 或 resume { } 都报 text_resume_dynamic_only；续写只在提交 JSON 用 resume:true+entry 动态指定起点）。"
     "解析后自动补 schema、id（.flow 文件名作 id 优先，否则内容哈希）、deck（编译/安装时取当前 deck）；没有 when/require=无条件。"
     "安装/运行条件由经验脚本（exp_script）把关，flow 只写执行计划；步骤 when / if / while / branch 是执行期分支，不是安装条件。"
     "可选 auto { ... } 机械应答默认：auto { select_card count=min names=[...]; select_option index=0; select_effect_yn yes=true; select_position position=face_up_attack; select_chain names=[...] }。"
@@ -295,6 +304,7 @@ LLM_FLOW_HINT = (
     "② select_option/select_effect_yn/select_yesno 只有一个合法 offer（唯一 option，或只有 yes、无 no offer）→ 强制单 offer 自动结算（auto='forced_unique'），该提示本身不需要写步骤；写了 flow.auto 则该 auto 是断言，映射失败不回退到强制默认。"
     "③ select_place / select_chain 窗口（己方回合以及有 active flow 的对方回合窗口）未写显式步骤时进入默认决策链：flow 显式步骤/auto/response/phase_policy > 置信度最高且经当前剩余 flow 真实编译验证的经验脚本默认（source=exp_default，事件带 flow_default_source/script/confidence/verified_by）> 机械默认（首个合法 place / 非 forced pass 或首个 forced；source=flow_auto，flow_default_source=mechanic）。compile/dryrun 与运行期同一条链。"
     "④ 卡名（card/card_id/names）保留：它是意图与断言，不要省略；省略只针对引擎已确定的数量/唯一答案/位置/连锁。省略绝不绕过逐行动结算完整性（activate/summon/spsummon 仍需结算完成证据）。"
+    "【效果特召宏·spsummon_effect·2027-01-01】效果特殊召唤“我知道召哪张卡”且被召唤卡有登场诱发时，在触发它的 activate/chain 的 effect{} 内写 spsummon_effect <card_id|完整卡名> { place … chain <同一张卡> { effect { …它自己的结算… } } }：目标选择被宏吸收、落位写块内普通 place 步骤（不写 place= 头部参数）；登场诱发的 DSL 语义是独立效果发动：chain <同一张卡> = 发动（隐含 yes），空块 {} / pass = 不发动（隐含 no）；不要写 effect_yes/effect_no，也不要在 auto 写该卡的 select_effect_yn/select_yesno——编译器/执行层自动适配引擎 yn 窗口并解决 auto 冲突（空块不会被 auto yes 激活，chain 不会被 auto no 拦住）；特召源自己的选卡/送墓步骤留在宏外、块内只回答被召唤卡的窗口；嵌套宏只能写在 chain 的 effect 内。有当前快照的 compile/dryrun 会用真实引擎有界展开（≤8 次/4s，同一快照）；无快照仅静态预览不能提交/安装（spsummon_effect_unverified）。旧平铺写法（特召源 effect 里平铺被召唤卡目标 select_card + effect_*/chain A，可被宏表达）会被硬拒 spsummon_legacy_flat_rejected，请按错误里的 suggestion 改写；同时触发其他卡/多目标/对手选择/泛用任意选卡不适用宏，仍写显式 select_card/place/effect_*/chain 通用写法。"
     "【行动块】header 后可跟同级 cost { } / chain 卡名 { ... } / effect { ... }（含决策步骤必须写；全自动可省略）；结算顺序=嵌套顺序（chain 内 effect 先结算，外层 effect 后）。"
     "chain 卡名 { ... } 是我方连锁（select_chain 的 chain offer）；opp chain 卡名 { ... } 是预期对手动作（编译 scope+opponent match；on_mismatch=skip|interrupt；对手 cost/effect 是假设，运行期不执行）。opp 只能加在动作头前。"
     "【阶段锚定·2027-01-01】phase <name> { ... }（name=Draw/Standby/Main1/Battle/Main2/End，大小写不敏感，只能顶层语句序列；不能嵌进 if/while/branch/scope/chain/activate）是执行锚点不是安装条件；头不消耗 prompt，块内首步回答当前 prompt。匹配=我方回合+obs.phase 命中（Battle 覆盖 BattleStart/BattleStep/Damage/DamageCal/Battle）+当前 prompt 是该阶段决策面（Draw/Standby/End→select_chain；Main1/Main2→select_idle；Battle→select_battle/select_chain）；进入后块内步骤顺序执行。锚前中间 prompt 必须由前序块/auto/policy 覆盖，否则 phase_anchor_not_matched 中断→replan（不等待/不跳过）。"
@@ -304,8 +314,8 @@ LLM_FLOW_HINT = (
     "flow 写了的层依次执行，没写的后续连锁层自动机械 pass（不再额外询问）；flow 打完即止。只有 policy 明确 ask 的窗口才进 LLM；"
     "强制/唯一 offer 与只有 no 的窗口由确定性层直接回答。对方回合 authoring 是唯一允许顶层 chain 卡名 / chain_pass-only 短 flow 的场景"
     "（它们是显式的手坑/不连锁断言，不是纯提示回答）；己方回合的 single_step_flow 规则不变。"
-    "opp phase Battle { chain 卡名 { effect {...} } }（可选参数 on_mismatch=skip|interrupt 直接写在 { 前，如 opp phase Battle on_mismatch=interrupt { ... }；不要写方括号）匹配对方进入该阶段的时点（obs-diff phase_enter，对手回合；dryrun 驱动对方转阶段；on_mismatch 默认 skip）。示例：phase Draw { chain 绚岚之见神 { effect { option 0 return unknown } } }。resume 可以写在 phase 块内。"
-    "【chain 块合法内容】cost {} / effect {} / chain / opp chain / pass / 平级 place（+ 退出点 resume）；return unknown 写在产生未知的 effect{} 最后一行（不能裸写在 chain 直接层/文件顶层/phase 直接层：text_scope_violation）。提示步骤（select_card/effect_yes/effect_no/option/position/place/announce 等）不能裸写在 chain 块内——必须包进 effect { ... }（cost 步骤写进 cost { ... }）；也不能写在顶层语句序列或 phase 块直接层，只能写在触发它的 action/chain 的 cost{}/effect{}（或这些块内的 if/while/branch）：文件头裸 select_card 会报 text_scope_violation（这是结算提示步骤，需要外层动作/结算作用域）。正例 chain 卡 { effect { option 0 } }；反例 chain 卡 { option 0 } 会报 chain_unsupported_stmt（chain 块内不支持 'option'…提示步骤请写 effect { … }），这时改语句位置而不是调括号；只有真的缺 } 才报 text_unbalanced；编译器不会自动补 }。"
+    "opp phase Battle { chain 卡名 { effect {...} } }（可选参数 on_mismatch=skip|interrupt 直接写在 { 前，如 opp phase Battle on_mismatch=interrupt { ... }；不要写方括号）匹配对方进入该阶段的时点（obs-diff phase_enter，对手回合；dryrun 驱动对方转阶段；on_mismatch 默认 skip）。示例：phase Draw { chain 绚岚之见神 { effect { option 0 return unknown } } }。phase 块内也不写 resume。"
+    "【chain 块合法内容】cost {} / effect {} / chain / opp chain / pass / 平级 place；return unknown 写在产生未知的 effect{} 最后一行（不能裸写在 chain 直接层/文件顶层/phase 直接层：text_scope_violation）。提示步骤（select_card/effect_yes/effect_no/option/position/place/announce 等）不能裸写在 chain 块内——必须包进 effect { ... }（cost 步骤写进 cost { ... }）；也不能写在顶层语句序列或 phase 块直接层，只能写在触发它的 action/chain 的 cost{}/effect{}（或这些块内的 if/while/branch）：文件头裸 select_card 会报 text_scope_violation（这是结算提示步骤，需要外层动作/结算作用域）。正例 chain 卡 { effect { option 0 } }；反例 chain 卡 { option 0 } 会报 chain_unsupported_stmt（chain 块内不支持 'option'…提示步骤请写 effect { … }），这时改语句位置而不是调括号；只有真的缺 } 才报 text_unbalanced；编译器不会自动补 }。"
     "【逐行动最小结算】每个 activate/summon/spsummon 必须各自推进到结算完成（回到 select_idle/select_battle/duel_end）：用 follow/后续步骤或 auto 覆盖 select_card/option/effect_yes/no/position/place/chain 等结算提示；"
     "否则真实 dryrun 报 resolution_incomplete（带行号）。唯一合法提前结束是 return unknown（写在产生未知的行动 effect{}（或 cost{}）块内最后一条可执行语句；文件顶层/phase 直接层/chain 直接层写会报 text_scope_violation），且只有行动中已实际引入未知信息（抽卡身份/对方隐藏选择）才可截断；"
     "引入未知后运行期在下一结算提示给一次 flow_continue 续写机会。没有单独的 cut/exit op。"
@@ -315,13 +325,14 @@ LLM_FLOW_HINT = (
     "无限定且命中候选数超过要消耗的数量 → compile/dryrun 出 card_ref_ambiguous warning（带行号，不失败，提示加 zone/index）；运行期按 offer 顺序取第一个/前 n 个并发 flow_card_ref_ambiguous 事件。"
     "select_card [names] 是优先顺序+补足；names 元素可混写卡名字符串与整数 card_id（整数按 card_id 匹配，如 select_card [76072561] 或 [76072561, 闪刀姬=零露]）；auto 的 names 同规则。单卡可省略列表：select_card 卡名 / select_card 76072561 等价于 [卡名]/[76072561]（多卡或优先级必须写列表；带 =/空格/括号/# 的卡名仍要双引号）。严格筛选写 card/card_id/name_contains 或 zone+index。"
     "【select_unselect_card·2027-01-01】Link 素材/SelectSubGroup 等 select_unselect_card prompt 由现有 select_card 步骤回答（不新增 op）：写 `select_card [卡名或id...] count=N zone=...`；引擎按目标卡自动逐个 toggle（u:/us:，已选多出的会取消）并在满足 min/max 后自动 finish，这个多步状态由 flow 运行时内部记账，不需要写多个步骤。候选不足/条件不满足（比如目标卡不在 offers、finishable=false 且无法满足 min）会 step_no_legal_mapping 中断→replan；不要伪造 finish。`count=0` 表示空选择（有 cancel offer 发 cancel，否则 finish）。该 prompt 属结算提示，select_card 步骤必须写在触发行动的 effect{}（cost 写 cost{}）或 follow/后续步骤里，不能文件头/顶层裸写。"
-    "【续写·裸 resume】续写文件保持原语法，只在退出点位置写裸关键字 resume（不带 {}；全文件最多一个）。resume 之前=已执行上下文/骨架（不编译不重放；动作头 op+卡名链必须匹配上一段尾部行动链，否则 resume_skeleton_mismatch 带行号；上一段必须是合法未知截断 resolution_cut，或当前仍有在飞行动的中断重规划且骨架与该 flow 尾部行动链一致）。行动仍在结算中的续写必须保留外层骨架：activate 卡名 换行 effect { resume 换行 select_card [...] ... }（chain/嵌套 chain 同理，resume 放在 effect{} 的退出点）；不允许文件头裸写 select_card/effect_yes/option/position/place 等结算步骤（text_scope_violation），要么文件内 resume 保骨架，要么走动态 entry。"
-    "resume 之后=可执行续写：按「当前块剩余→逐层出块后外层块后续（如外层 effect）→最外层新步骤」展开成扁平执行序列；三层嵌套（如 activate 交闪 → chain 连刀 → chain 零衣/见神）每层后续都可在原位重写并带 if 分叉。"
-    "resume 可以写在最外层（其后只能接动作/assert 等顶层语句，不能直接接结算提示步骤）、行动头 follow/chain/effect 块内和 phase 块内；不能写在 if/while/branch/scope/opp 块内。续写从当前 prompt 接管，首步必须是当前 prompt 的答案（choice 可省略由入口推导；写了必须一致）；整个续写序列由真实 dryrun 从当前快照逐段校验（错位带源码行号）；按未知截断后的续写必须有引擎证明把中断行动推进到结算完成。"
+    "【续写·动态 entry（唯一渠道）】手写 resume 渠道已关闭：文本里的裸 resume 报 text_resume_dynamic_only，JSON 的 resume 元数据报 resume_dynamic_only（compile/install 都拒）。flow 文件=纯计划模板，不写 resume。续写：flow_file 指同一模板/库 ref，最终 JSON 顶层写 \"resume\":true,\"entry\":\"<定位器>\"（不复制、不改正文；模板必须不含 resume）。entry 选择器：<op> <卡名|id:<n>> [#N]（同名第 N 个）或 phase <名>；兜底 path:steps[i].follow[j] / n:<N>。"
+    "entry 语义=在该步前虚拟插入 resume：entry 之前是已执行上下文（不执行、不重放），之后展平成扁平执行序列（当前块剩余→逐层出块后外层块后续→最外层新步骤）；首步必须回答当前 prompt/offers（choice 可省略由入口推导，写了必须一致）。"
+    "结算中断续写（当前 prompt 是 select_card/effect_yes/option/position/place/select_unselect_card 等）时 entry 必须指向模板里能回答当前 prompt 的步骤（例如该动作 effect 内的 select_card 步）；entry 在 activate/chain/summon 的 effect/follow 内时只校验当前动作骨架：活动 flow open_actions、obs.chain、params.card、上一段回执必须能证明最内层动作仍在飞，否则 entry_skeleton_unverified/mismatch 带行号硬拒；顶层 entry（空骨架）直接通过。若当前 prompt 来自 flow 外的新动作（例如 gate-skip 后的普通单步发动），旧 flow 不应再消费它：按普通单步回答，或提交新 flow/动态 entry 指向新动作。"
+    "写新计划时按完整动作写（activate 卡名 换行 effect { select_card [...] ... }）；文件头裸写 select_card/effect_yes/option/position 等结算步骤报 text_scope_violation，不要尝试用文件内 resume 保骨架。整个后缀由真实 dryrun 从当前快照校验（错位带源码行号）。"
     "【校验/工具】错误带 1-based line/column/snippet/reason/code/step/path，按行修改 → compile/dryrun → 再提交。无法紧凑表达或旧 JSON 步骤（如 repeat）用 raw {...} 逃生口。"
     "被中断/走完后继续用 flow_file 提交新计划（不要只给单步裸 choice；authoring 场景禁止裸 choice）。关键假设点写 assert id=... label=... expect=[...]（数值 {stat,cmp,value} / 卡区 {side,zone,card|card_id|name_contains,exists|count} / all/any/not）；真实 dryrun 失败 assert_failed 带行号，运行期失败/未知中断 replan。"
     "阶段规划必须产出完整 flow（不是只写 phase_policy/plan 文本）：包含要发动的卡/动作及之后所有必然后续 prompt 的步骤，每个 activate/summon/spsummon 推进到结算完成。"
-    "【动态 resume·2027-01-01】库 flow 是纯计划模板（正文不写 resume）。同一模板要在当前中断点之后继续：最终 JSON 顶层写 \"resume\":true,\"entry\":\"<定位器>\"（flow_file 仍指同一模板/库 ref；不复制不改正文）。entry 优先写动作头/步骤选择器：activate/chain/summon/select_card/phase + 卡名（或 phase 名），同名第几个写 #N；精确兜底 path:steps[i].follow[j]。entry 等价于在该步前插入裸 resume：之前是已执行上下文（不执行、不核对更早前缀），之后按现有 resume 规则展开；首步必须回答当前 prompt/offers。若 entry 在 activate/chain/summon 的 effect/follow 内，只校验当前 chain/行动骨架：活动 flow 的 open_actions、obs.chain、当前 prompt 的 params.card、flow_resume_expect、本局执行回执必须能证明最内层动作仍在飞，否则 entry_skeleton_mismatch/entry_skeleton_unverified 硬拒；顶层 entry（空骨架）直接通过。resume:true 必须带 entry；正文已有 resume 时不要带 entry/resume:false（resume_marker_conflict）。完全匹配直接 library: ref 整份执行；缺卡/改步骤用 flow_tool write from_library 复制副本改 1-2 步；只换续写起点用动态 entry。先用 flow_tool compile/dryrun 传同样 resume/entry 预演（错误带 1-based 行号）。"
+    "【动态 resume·2027-01-01】库 flow 是纯计划模板（正文不写 resume；模板含 resume 元数据会被拒 resume_dynamic_only）。同一模板要在当前中断点之后继续：最终 JSON 顶层写 \"resume\":true,\"entry\":\"<定位器>\"（flow_file 仍指同一模板/库 ref；不复制不改正文）。entry 优先写动作头/步骤选择器：activate/chain/summon/select_card/phase + 卡名（或 phase 名），同名第几个写 #N；精确兜底 path:steps[i].follow[j]。entry 等价于在该步前插入裸 resume：之前是已执行上下文（不执行、不核对更早前缀），之后展平；首步必须回答当前 prompt/offers。若 entry 在 activate/chain/summon 的 effect/follow 内，只校验当前 chain/行动骨架：活动 flow 的 open_actions、obs.chain、当前 prompt 的 params.card、flow_resume_expect、本局执行回执必须能证明最内层动作仍在飞，否则 entry_skeleton_mismatch/entry_skeleton_unverified 硬拒；顶层 entry（空骨架）直接通过。resume:true 必须带 entry。完全匹配直接 library: ref 整份执行；缺卡/改步骤用 flow_tool write from_library 复制副本改 1-2 步；只换续写起点用动态 entry。先用 flow_tool compile/dryrun 传同样 resume/entry 预演（错误带 1-based 行号）。"
 )
 
 
@@ -339,11 +350,12 @@ FLOW_TOOL_HINT = (
     "写前先 flow_tool list/read 查看本局已有草稿并复用/增量修改（同一文件可反复 compile）；被打回重试或 fallback 后重新进入 authoring 时，沙箱里的旧草稿仍在，不要无视已有文件从零重写。"
     "路径只允许沙箱内相对 .json/.md/.flow，禁止 ../、绝对路径与盘符。"
     "【省略与默认链】select_card 省略 count = 引擎固定数量（多选写 count=min|max|N；写了但超出 [min,max] 带行号失败）；单卡糖：select_card 卡名 / select_card 76072561 等价于 select_card [卡名]/[76072561]（单卡可省列表，多卡/优先级必须写 [..]；带 = 等特殊字符的卡名要加双引号）；唯一 option / 只有 yes 的 effect_yn|yesno 自动结算、无需步骤（flow.auto 显式映射是断言不回退）；未写 place/己方 chain 时：经验脚本默认（经同一 dryrun 编译验证，source=exp_default）> 机械默认（source=flow_auto）；compile/dryrun 的 default_chain 字段列出每次接管的 script/confidence/verified_by/尝试次数。"
+    "【效果特召宏·spsummon_effect·2027-01-01】效果特殊召唤“我知道召哪张卡”且被召唤卡有登场诱发时，在触发它的 activate/chain 的 effect{} 内写 spsummon_effect <card_id|完整卡名> { place … chain <同一张卡> { effect { …它自己的结算… } } }：目标选择被宏吸收、落位写块内普通 place 步骤（不写 place= 头部参数）；登场诱发的 DSL 语义是独立效果发动：chain <同一张卡> = 发动（隐含 yes），空块 {} / pass = 不发动（隐含 no）；不要写 effect_yes/effect_no，也不要在 auto 写该卡的 select_effect_yn/select_yesno——编译器/执行层自动适配引擎 yn 窗口并解决 auto 冲突（空块不会被 auto yes 激活，chain 不会被 auto no 拦住）；特召源自己的选卡/送墓步骤留在宏外、块内只回答被召唤卡的窗口；嵌套宏只能写在 chain 的 effect 内。有当前快照的 compile/dryrun 会用真实引擎有界展开（≤8 次/4s，同一快照）；无快照仅静态预览不能提交/安装（spsummon_effect_unverified）。旧平铺写法（特召源 effect 里平铺被召唤卡目标 select_card + effect_*/chain A，可被宏表达）会被硬拒 spsummon_legacy_flat_rejected，请按错误里的 suggestion 改写；同时触发其他卡/多目标/对手选择/泛用任意选卡不适用宏，仍写显式 select_card/place/effect_*/chain 通用写法。"
     "【卡牌契约·2027-01-01】写卡前/遇到连锁卡可用 flow_tool card_info 查契约：{\"flow_tool\":{\"tool\":\"card_info\",\"card\":\"卡名\"}}（也接受 id 密码）；返回 cost 是否选卡、effect 结算会问的 select_card/option/yes-no 顺序与候选范围、触发时点、校准状态；authoring 提示会附当前卡组核心卡紧凑摘要。"
     "【留存 flow 只读+无注入】{\"flow_tool\":{\"tool\":\"library_list\"}} / {\"flow_tool\":{\"tool\":\"library_read\",\"ref\":\"library:<deck>/<id>\"}} 可读 app/flows 资产与当前 P6 库；执行留存 flow 必须显式提交 flow_file=\"library:<deck>\" 或 \"library:<deck>/<id>\"。"
-    "没有卡组默认 flow 的自动安装/注入：不写 chain/chain_pass 或 auto.select_chain 时己方 select_chain 窗口走机械默认（非 forced pass / 首个 forced），不会替你连锁；combo 要自己写 chain 并把连锁卡自己的结算选择写全（如交闪上连锁连刀，连刀要写送墓场上卡 + 额外卡组选闪刀姬两段 select_card）。"
+    "没有卡组默认 flow 的自动安装/注入：不写 chain/chain_pass 或 auto.select_chain 时己方 select_chain 窗口走机械默认（非 forced pass / 首个 forced），不会替你连锁；combo 要自己写 chain 并把连锁卡自己的结算选择写全（如交闪上连锁连刀：先写连刀自己送墓场上卡的 select_card，再用 spsummon_effect <闪刀姬卡号> { place … chain <同一卡号> { effect { ... } } } 写效果特召与被召唤卡触发结算；不发动其可选登场诱发用空块）。"
     "对方回合的 chain/chain_pass 必须写进 flow（对方回合窗口同样遵循 flow > policy/response/phase plan > 机械 pass/forced-first 的顺序；写了什么打什么，没写的层自动 pass）。"
-    "【flow_tool·动态 entry】{\"flow_tool\":{\"tool\":\"compile\"|\"dryrun\"|\"install\",\"path\":\"xxx.flow\",\"resume\":true,\"entry\":\"activate 卡名#1\"}} 可预演同一模板的动态续写；结果带 resume_entry{entry_resolved,skeleton,skeleton_verified,evidence,suffix_verified}，错误带行号。write 仍用 from_library/library_ref 复制副本（库模板只读）；compile/dryrun 不写库；最终提交仍用 flow_file + resume/entry。"
+    "【flow_tool·动态 entry】{\"flow_tool\":{\"tool\":\"compile\"|\"dryrun\"|\"install\",\"path\":\"xxx.flow\",\"resume\":true,\"entry\":\"activate 卡名#1\"}} 可预演同一模板的动态续写（模板文件本身不含 resume；手写 resume 文件会被拒 text_resume_dynamic_only）；结果带 resume_entry{entry_resolved,skeleton,skeleton_verified,evidence,suffix_verified}，错误带行号。write 仍用 from_library/library_ref 复制副本（库模板只读）；compile/dryrun 不写库；最终提交仍用 flow_file + resume/entry。"
     "【flow_tool·write 示例·from_library】{\"flow_tool\":{\"tool\":\"write\",\"path\":\"copy.flow\",\"from_library\":\"library:<deck>/<id>\"}}（不写 content：把库正文复制到沙箱，再只改缺失卡 1-2 步；别名 library_ref/copy/copy_from 同义；直接写 content 也可）。"
     "【书写 skill·ygo-flow-dsl】主册随 flow_authoring 自动注入；完整语法/动作连锁/控制流/resume+entry/资产复用/真实排错见分册，按需在最终 JSON 附 \"load_skill\":\"ygo-flow-dsl-syntax\"（或 -actions / -control / -resume / -assets / -troubleshooting；下一轮注入；本次仍须给合法 flow_file）。卡指称优先写 card_id（数字密码，从 observation 的 id / 卡牌契约 / card_info 取）；用卡名时特殊字符（=、空格、括号、#）必须加双引号；select_card 与 auto 的 names= 也接受整数 card_id（整数按 card_id 匹配）；当前 prompt 是 select_unselect_card 时仍写 select_card（一次性目标选择，运行时自动 toggle→finish）。"
 )
@@ -407,6 +419,26 @@ class CardDB:
             return None
         return self.get(row[0]) if row else None
 
+    def by_name_all(self, name):
+        """All cards whose exact name is *name* (ambiguity detection for meta)."""
+        if not isinstance(name, str) or not name:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT id FROM texts WHERE name = ?",
+                                    (name,)).fetchall()
+            finally:
+                conn.close()
+        except Exception:
+            return []
+        out = []
+        for row in rows or []:
+            info = self.get(row[0])
+            if info:
+                out.append(info)
+        return out
+
 
 def type_tokens(raw_type):
     raw = int(raw_type or 0)
@@ -452,6 +484,214 @@ def _validate_when(when, where, errors):
 
 
 _CARD_FIELDS = ("card", "card_id", "name_contains", "text_contains")
+
+
+# ----------------------------------------------------------------------
+# 2027-01-01 injection framework T1: flow meta (document header comments)
+# ----------------------------------------------------------------------
+def flow_meta(doc):
+    """Canonical meta object of a flow doc (None when untagged/legacy)."""
+    if isinstance(doc, dict) and isinstance(doc.get("meta"), dict) and doc.get("meta"):
+        return doc.get("meta")
+    return None
+
+
+def _card_db_lookup_name(card_db, name):
+    hits = []
+    try:
+        if hasattr(card_db, "by_name_all"):
+            hits = card_db.by_name_all(name) or []
+        else:
+            info = card_db.by_name(name)
+            if info:
+                hits = [info]
+    except Exception:
+        hits = []
+    return hits
+
+
+def normalize_flow_meta_cards(meta, card_db=None):
+    """Resolve meta.cards names to card ids in place; return unresolved items.
+
+    Canonical meta stores only int card ids.  Names without a card_db (work
+    sandbox parse) stay strings and are resolved at validation time; compile
+    calls this before hashing so the sha covers the canonical meta.
+    """
+    unresolved = []
+    if not isinstance(meta, dict):
+        return unresolved
+    meta.setdefault("schema", FLOW_META_SCHEMA)
+    cards = meta.get("cards")
+    if not isinstance(cards, list):
+        return unresolved
+    out = []
+    for i, c in enumerate(cards):
+        if isinstance(c, bool):
+            out.append(c)
+            continue
+        if isinstance(c, int):
+            out.append(c)
+            continue
+        if isinstance(c, str):
+            s = c.strip()
+            if re.fullmatch(r"[0-9]+", s or ""):
+                out.append(int(s))
+                continue
+            if card_db is not None:
+                hits = _card_db_lookup_name(card_db, s)
+                if len(hits) == 1 and hits[0].get("id") is not None:
+                    out.append(int(hits[0].get("id")))
+                    continue
+                unresolved.append({"index": i, "name": s, "hits": len(hits)})
+                out.append(c)
+                continue
+            out.append(s)
+            continue
+        unresolved.append({"index": i, "name": str(c), "hits": 0})
+        out.append(c)
+    meta["cards"] = out
+    return unresolved
+
+
+def validate_flow_meta(meta, card_db=None, strict=False, axes=None):
+    """Validate optional flow meta (ygo-flow-meta/1); returns error strings.
+
+    strict=True requires meta to be present (used by migration/check tooling);
+    the duel-time/promotion path is soft (user ruling: untagged flows stay
+    valid, header metadata is consumed when present).
+    """
+    errors = []
+    if meta is None or meta == {}:
+        if strict:
+            errors.append("meta_required: flow 缺少头注释 meta（@intent/@cards/@kind/@requires）；"
+                          "新资产建议写全，旧/untagged 资产仍可加载")
+        return errors
+    if not isinstance(meta, dict):
+        return ["flow_meta_invalid: meta must be an object"]
+    for k in meta:
+        if not isinstance(k, str):
+            errors.append("meta: non-string key %r" % (k,))
+            continue
+        if k in FLOW_META_KEYS or k.startswith("x_"):
+            continue
+        errors.append("meta.%s: unknown field (allowed: %s, x_*)" % (
+            k, ", ".join(FLOW_META_KEYS)))
+    sch = meta.get("schema")
+    if sch is not None and sch != FLOW_META_SCHEMA:
+        errors.append("meta.schema must be %r" % FLOW_META_SCHEMA)
+    # a present meta must carry the core fields (softness only governs whether
+    # meta may be absent at all)
+    for k in ("intent", "kind", "requires"):
+        if k not in meta or meta.get(k) in (None, ""):
+            errors.append("meta.%s: required field is missing" % k)
+    intent = meta.get("intent")
+    if intent is not None:
+        if not isinstance(intent, str):
+            errors.append("meta.intent must be a string")
+        elif not (1 <= len(intent) <= 400):
+            errors.append("meta.intent must be 1..400 chars (got %d)" % len(intent))
+    req = meta.get("requires")
+    if req is not None:
+        if not isinstance(req, str):
+            errors.append("meta.requires must be a string")
+        elif not (1 <= len(req) <= 600):
+            errors.append("meta.requires must be 1..600 chars (got %d)" % len(req))
+    kind = meta.get("kind")
+    if kind is not None and kind not in FLOW_META_KINDS:
+        errors.append("meta.kind invalid: %r (allowed: %s)" % (
+            kind, " | ".join(FLOW_META_KINDS)))
+    cards = meta.get("cards")
+    if cards is None:
+        cards = []
+    if not isinstance(cards, list):
+        errors.append("meta.cards must be a list of card ids")
+        cards = []
+    if len(cards) > 24:
+        errors.append("meta.cards: at most 24 cards (got %d)" % len(cards))
+    if not cards and kind in ("card_template", "response"):
+        errors.append("meta.cards: required non-empty for kind=%s (at least one "
+                      "associated card id)" % kind)
+    if card_db is not None:
+        unresolved = normalize_flow_meta_cards(meta, card_db)
+        for u in unresolved:
+            if u.get("hits", 0) > 1:
+                errors.append("meta.cards[%s]: ambiguous card name %r" % (
+                    u.get("index"), u.get("name")))
+            else:
+                errors.append("meta.cards[%s]: unknown card name %r (use a card id "
+                              "or an exact cards.cdb name)" % (u.get("index"), u.get("name")))
+        cards = meta.get("cards") if isinstance(meta.get("cards"), list) else cards
+    for i, c in enumerate(cards):
+        if isinstance(c, bool):
+            errors.append("meta.cards[%d] must be a card id (int)" % i)
+        elif isinstance(c, int):
+            if card_db is not None:
+                info = None
+                try:
+                    info = card_db.get(c)
+                except Exception:
+                    info = None
+                if not info:
+                    errors.append("meta.cards[%d]: card id %s not in cards.cdb" % (i, c))
+        elif isinstance(c, str):
+            # names are accepted only when unresolved (no card_db); with a db
+            # they were normalized above and unknown ones already reported.
+            if card_db is not None:
+                errors.append("meta.cards[%d]: unresolved card name %r" % (i, c))
+            elif not re.fullmatch(r"[0-9]+|[^\n]{1,80}", c):
+                errors.append("meta.cards[%d]: invalid card reference %r" % (i, c))
+        else:
+            errors.append("meta.cards[%d] must be a card id (int) or name" % i)
+    axis = meta.get("axis")
+    if axis is not None:
+        if not isinstance(axis, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", axis):
+            errors.append("meta.axis: invalid axis id %r" % (axis,))
+        elif isinstance(axes, (list, tuple, set)) and axis not in axes:
+            errors.append("meta.axis: %r is not a registered axis" % axis)
+    if "when" in meta:
+        w = meta.get("when")
+        if not isinstance(w, dict):
+            errors.append("meta.when must be an object")
+        else:
+            _validate_when(w, "meta.when", errors)
+    slots = meta.get("slots")
+    if slots is not None:
+        if not isinstance(slots, list):
+            errors.append("meta.slots must be a list")
+        else:
+            for i, sl in enumerate(slots):
+                if not isinstance(sl, dict):
+                    errors.append("meta.slots[%d] must be an object" % i)
+                    continue
+                for k in sl:
+                    if k not in ("name", "kind", "description", "default", "cards",
+                                 "required"):
+                        errors.append("meta.slots[%d].%s: unknown slot field" % (i, k))
+                if not isinstance(sl.get("name"), str) or not sl.get("name"):
+                    errors.append("meta.slots[%d].name required" % i)
+    return errors
+
+
+def slot_placeholder_errors(doc):
+    """Fail-closed on slot placeholders in the body (v1 has no slot binding)."""
+    errors = []
+
+    def walk(v, path):
+        if isinstance(v, dict):
+            for k, x in v.items():
+                if k == "meta":
+                    continue
+                walk(x, path + "." + str(k) if path else str(k))
+        elif isinstance(v, list):
+            for i, x in enumerate(v):
+                walk(x, "%s[%d]" % (path, i))
+        elif isinstance(v, str):
+            if "{{" in v or "}}" in v or "${" in v:
+                errors.append(path + ": flow_meta_slots_unimplemented: 正文含槽位占位符 %r；"
+                              "v1 不支持参数化槽位，请写明确卡名/卡号（槽位只写在 @requires 文本里）"
+                              % v[:80])
+    walk(doc.get("steps") if isinstance(doc, dict) else None, "steps")
+    return errors
 
 # 2026-12-31 card-reference disambiguation.  A card reference is resolved in
 # this priority order: card_id (password) > card (exact name) > name_contains.
@@ -920,6 +1160,12 @@ def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False):
             errors.append(w + " must be an object")
             continue
         op = step.get("op")
+        if op in MACRO_OPS:
+            errors.append(w + ": spsummon_effect_unexpanded: 编译期宏 spsummon_effect 未展开"
+                          "（内部错误：validate/install/runtime 只接受展开后的普通步骤）；"
+                          "请先用有当前快照的 compile/dryrun 让 flow_macro 展开，"
+                          "或改用显式 select_card/place/effect_*/chain 写法")
+            continue
         if op == "opponent":
             # 2026-12-31: the opponent's action must start a scope block.
             if not (allow_opponent and i == 0):
@@ -1646,13 +1892,22 @@ def validate_plan_meaning(doc, errors, allow_short=False, allow_chain_only=False
 
 
 def validate_flow(doc, deck=None, card_db=None, deck_ids=None, strict_completeness=False,
-                  allow_short=False, allow_chain_only=False):
+                  allow_short=False, allow_chain_only=False, require_meta=False):
     """Raise FlowError on any statically checkable problem."""
     errors = []
     if not isinstance(doc, dict):
         raise FlowError(["flow must be a JSON object"])
     if doc.get("schema") != SCHEMA:
         errors.append("schema must be %r" % SCHEMA)
+    if doc.get("resume") is not None:
+        # 2027-01-01 user ruling: hand-written resume is banned.  A flow file
+        # is a pure plan template; continuation is submission-time dynamic
+        # entry (resume:true + entry).  Reject canonical resume metadata at
+        # validate/compile/install (also blocks old stored/JSON bypasses).
+        errors.append(
+            "resume_dynamic_only: flow 文件不能带 resume 元数据（手写 resume 渠道已关闭，"
+            "会把续写中断点焊死在模板里、无法复用）；续写请在提交 JSON 用 resume:true + entry 动态指定起点，"
+            "flow 文件保持纯计划")
     fid = doc.get("id")
     if not isinstance(fid, str) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,59}$", fid or ""):
         errors.append("id must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,59}$")
@@ -1668,6 +1923,21 @@ def validate_flow(doc, deck=None, card_db=None, deck_ids=None, strict_completene
         errors.append("deck mismatch: flow is for %r, session deck is %r" % (doc.get("deck"), deck))
     _validate_when(doc.get("when"), "when", errors)
     _validate_when(doc.get("require"), "require", errors)
+    # 2027-01-01 injection framework T1: optional flow meta (header docstring).
+    # Soft by default (untagged flows stay valid); strict=True/require_meta only
+    # for migration/review tooling, per the user ruling (never hard-reject at
+    # duel/promotion time just because a header was not written).
+    try:
+        _meta = doc.get("meta")
+        if _meta is not None:
+            if isinstance(_meta, dict):
+                _meta.setdefault("schema", FLOW_META_SCHEMA)
+            errors.extend(validate_flow_meta(_meta, card_db=card_db, strict=False))
+        elif require_meta:
+            errors.extend(validate_flow_meta(None, card_db=card_db, strict=True))
+        errors.extend(slot_placeholder_errors(doc))
+    except Exception as exc:
+        errors.append("meta validation exception: " + type(exc).__name__)
     _validate_auto(doc.get("auto"), errors)
     if doc.get("response") is not None:
         errors.extend(response_plan_errors(doc.get("response"), "response"))
@@ -2122,7 +2392,10 @@ def remaining_doc(state):
             i = int(f.get("i") or 0)
         except Exception:
             i = 0
-        rem = copy.deepcopy(steps[i:]) if 0 <= i < len(steps) else []
+        # 2027-01-01 runtime-only keys (_src_path, _resolution_of_activation)
+        # are controller bookkeeping; never send them to the dryrun sidecar.
+        rem = (_strip_runtime_keys(copy.deepcopy(steps[i:]))
+               if 0 <= i < len(steps) else [])
         if k == "loop":
             return None
         if k == "scope":
@@ -3111,6 +3384,23 @@ def execute_step(step, prompt, params, offers, obs=None):
         if any(isinstance(o, dict) and str(o.get("id")) == "no" for o in offers or []):
             return {"ok": True, "choice": ["no"], "detail": "chain_pass"}
         return {"ok": False}
+    if op == "chain" and prompt in ("select_effect_yn", "select_yesno"):
+        # 2027-01-01 user ruling: the DSL writes `chain <card>` to declare
+        # "activate this card's effect"; the engine may push the optional summon
+        # trigger as a yes/no window (select_effect_yn with params.card) instead
+        # of a select_chain offer.  Adapter: answer yes when the window names
+        # the chain step's card and a yes offer exists.  A window for another
+        # card (no identity match) is left to flow.auto / the normal path.
+        _pc = (params or {}).get("card")
+        if (isinstance(_pc, dict)
+                and any(isinstance(o, dict) and str(o.get("id")) == "yes"
+                        for o in (offers or []))):
+            try:
+                if _card_selector_matches({"kind": "chain", "card": _pc}, step, obs):
+                    return {"ok": True, "choice": ["yes"],
+                            "detail": "chain implies effect_yes (engine yn adapter)"}
+            except Exception:
+                pass
     o, _warn = _match_kind_offer_ex(step, prompt, offers, obs)
     if o is None:
         return {"ok": False}
@@ -3531,8 +3821,8 @@ def derive_entry_choice(doc, prompt, params, offers, obs, opp_actions=None):
       * phase anchor: the first step inside the matched anchor (try_execute
         enters the block only when the anchor's phase/surface matches the
         current prompt; a non-matching anchor is a located error);
-      * resume: the text parser already flattened the continuation, so the
-        entry is the first executable step after `resume`.
+      * dynamic entry: the submission-time entry was flattened by the parser,
+        so the entry is the first executable step of the suffix.
 
     Pure: runs on a fresh state, never mutates the document or a live flow.
     Returns {ok: True, choice, kind: step|auto, source, step, detail} or
@@ -3645,6 +3935,49 @@ def step_path_by_value(doc, target):
         return None
 
     return walk(doc.get("steps"), "steps")
+
+
+def annotate_step_paths(doc):
+    """Return a deep copy of *doc* with runtime-only ``_src_path`` on steps.
+
+    The runtime stack works on deep copies of the steps, so matching an
+    interrupted step back to its canonical path by equality (step_path_by_value)
+    is ambiguous when identical steps appear twice, and needs the full original
+    document (not persisted in state).  Storing the canonical path as a runtime
+    key right on each step lets the controller map a runtime interrupt/dryrun
+    step back to its text line (line_map) or JSON source position
+    (flow_locate) without guessing by step ordinal.  Keys starting with '_' are
+    ignored by validate_flow/step_path_by_value and are stripped from dryrun
+    payloads by remaining_doc().
+    """
+    if not isinstance(doc, dict):
+        return doc
+    out = copy.deepcopy(doc)
+
+    def _tag(steps, prefix):
+        if not isinstance(steps, list):
+            return
+        for i, s in enumerate(steps):
+            if not isinstance(s, dict):
+                continue
+            p = "%s[%d]" % (prefix, i)
+            s["_src_path"] = p
+            for key in ("follow", "then", "else", "steps"):
+                if isinstance(s.get(key), list):
+                    _tag(s.get(key), p + "." + key)
+            for ci, case in enumerate(s.get("cases") or []):
+                if isinstance(case, dict):
+                    _tag(case.get("steps"), "%s.cases[%d].steps" % (p, ci))
+            if isinstance(s.get("default"), list):
+                _tag(s.get("default"), p + ".default")
+            plan = s.get("opponent_plan")
+            if isinstance(plan, dict):
+                for key in ("cost", "effect"):
+                    if isinstance(plan.get(key), list):
+                        _tag(plan.get(key), p + ".opponent_plan." + key)
+
+    _tag(out.get("steps"), "steps")
+    return out
 
 
 def describe(state, obs, limit=5):

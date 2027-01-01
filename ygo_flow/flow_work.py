@@ -20,6 +20,7 @@ this duel's and historical sandboxes to the review stage; review can compile
 (flow_compile.compile_flow_text), polish and persist a flow into the long-term
 flow library (flow_library) and modify/delete saved entries there.
 """
+import hashlib
 import json
 import os
 import re
@@ -208,7 +209,158 @@ def _parse_doc_text(text, flow_id=None, resume=None, entry=None):
         raise FlowWorkError("invalid_json: " + str(exc)[:160])
 
 
-def _load_doc(full, resume=None, entry=None):
+MACRO_CACHE_SUFFIX = ".macro"
+MACRO_CACHE_SCHEMA = "ygo-spsummon-macro-cache/1"
+
+
+def _sha_text(text):
+    return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
+
+
+def macro_entry_sig(resume=None, entry=None):
+    """Cache key for dynamic-entry instantiations of the same template."""
+    if resume in (None, False, "") and entry in (None, ""):
+        return "plain"
+    try:
+        raw = json.dumps({"resume": resume, "entry": entry}, sort_keys=True,
+                         ensure_ascii=False, default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    except Exception:
+        return "sig"
+
+
+def _macro_cache_full(full):
+    return str(full) + MACRO_CACHE_SUFFIX
+
+
+def _read_macro_cache_at(full, rel, source_text, resume=None, entry=None):
+    path = _macro_cache_full(full)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("schema") != MACRO_CACHE_SCHEMA:
+        return None
+    if data.get("source_rel") != rel or data.get("source_sha256") != _sha_text(source_text):
+        return None
+    ent = (data.get("entries") or {}).get(macro_entry_sig(resume, entry))
+    if isinstance(ent, dict) and isinstance(ent.get("expanded_doc"), dict):
+        return ent
+    return None
+
+
+def write_macro_cache(root, rel, source_text, expanded_doc, evidence, line_map=None,
+                      resume=None, entry=None):
+    """Persist the engine-verified expansion for this source revision (side file)."""
+    full, rel = resolve_path(root, rel)
+    src_sha = _sha_text(source_text)
+    path = _macro_cache_full(full)
+    data = {}
+    try:
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+    except Exception:
+        data = {}
+    if (not isinstance(data, dict) or data.get("schema") != MACRO_CACHE_SCHEMA
+            or data.get("source_rel") != rel or data.get("source_sha256") != src_sha):
+        data = {"schema": MACRO_CACHE_SCHEMA, "source_rel": rel,
+                "source_sha256": src_sha, "entries": {}}
+    entries = data.get("entries") if isinstance(data.get("entries"), dict) else {}
+    sig = macro_entry_sig(resume, entry)
+    try:
+        exp_sha = hashlib.sha256(json.dumps(expanded_doc, sort_keys=True).encode("utf-8")).hexdigest()
+    except Exception:
+        exp_sha = None
+    entries[sig] = {"expanded_doc": expanded_doc, "expanded_sha256": exp_sha,
+                    "macro_expansion": evidence,
+                    "line_map": line_map if isinstance(line_map, dict) else None,
+                    "source_sha256": src_sha, "entry_sig": sig}
+    if len(entries) > 8:
+        for k in list(entries.keys())[:-8]:
+            entries.pop(k, None)
+    data["entries"] = entries
+    data["macro_expansion"] = evidence
+    data["verified"] = bool(isinstance(evidence, dict) and evidence.get("verified"))
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+    return path
+
+
+def read_macro_cache(root, rel, source_text, resume=None, entry=None):
+    full, rel = resolve_path(root, rel)
+    return _read_macro_cache_at(full, rel, source_text, resume=resume, entry=entry)
+
+
+
+
+def work_file_has_macros(root, rel):
+    """(bool has_macros, raw_text) for a sandbox work flow (raw source, not cache)."""
+    try:
+        full, rel = resolve_path(root, rel)
+        with open(full, "r", encoding="utf-8") as f:
+            text = f.read()
+        doc = _parse_doc_text(text, flow_id=_flow_id_from_name(full))
+        from . import flow_macro
+        return bool(flow_macro.has_macros(doc)), text
+    except Exception:
+        return False, None
+
+def macro_evidence(root, rel, source_text):
+    """Top-level expansion evidence of a work file (or None) — review/promote gate."""
+    try:
+        full, rel = resolve_path(root, rel)
+        path = _macro_cache_full(full)
+        if not os.path.isfile(path):
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get("schema") != MACRO_CACHE_SCHEMA:
+            return None
+        if source_text is not None and data.get("source_sha256") != _sha_text(source_text):
+            return None
+        ev = data.get("macro_expansion")
+        if isinstance(ev, dict) and ev.get("verified"):
+            return ev
+    except Exception:
+        return None
+    return None
+
+
+def _apply_macro_cache(full, rel, text, doc, resume=None, entry=None):
+    """Swap a macro work doc for its engine-verified expanded doc (if cached)."""
+    try:
+        if not isinstance(doc, dict):
+            return doc
+        from . import flow_macro
+        if not flow_macro.has_macros(doc):
+            return doc
+        ent = _read_macro_cache_at(full, rel, text, resume=resume, entry=entry)
+        if not ent:
+            return doc
+        exp = ent.get("expanded_doc")
+        if not isinstance(exp, dict):
+            return doc
+        lm = ent.get("line_map")
+        if isinstance(lm, dict):
+            try:
+                flow_macro.register_line_map(text, exp, lm)
+            except Exception:
+                pass
+        return exp
+    except Exception:
+        return doc
+
+
+def _load_doc(full, resume=None, entry=None, rel=None):
     try:
         with open(full, "r", encoding="utf-8") as f:
             text = f.read()
@@ -216,8 +368,11 @@ def _load_doc(full, resume=None, entry=None):
         return None
     except Exception as exc:
         raise FlowWorkError("read_failed: " + type(exc).__name__)
-    return _parse_doc_text(text, flow_id=_flow_id_from_name(full),
-                           resume=resume, entry=entry)
+    doc = _parse_doc_text(text, flow_id=_flow_id_from_name(full),
+                          resume=resume, entry=entry)
+    if rel:
+        doc = _apply_macro_cache(full, rel, text, doc, resume=resume, entry=entry)
+    return doc
 
 
 def write_file(root, path, mode="replace", content=None, steps=None):
@@ -306,7 +461,7 @@ def delete_file(root, path):
 
 def load_doc(root, path, resume=None, entry=None):
     full, rel = resolve_path(root, path)
-    doc = _load_doc(full, resume=resume, entry=entry)
+    doc = _load_doc(full, resume=resume, entry=entry, rel=rel)
     if doc is None:
         raise FlowWorkError("not_found")
     return doc, rel
@@ -343,6 +498,7 @@ def load_doc_with_text(root, path, resume=None, entry=None):
         raise FlowWorkError("file_too_large")
     doc = _parse_doc_text(text, flow_id=_flow_id_from_name(full),
                           resume=resume, entry=entry)
+    doc = _apply_macro_cache(full, rel, text, doc, resume=resume, entry=entry)
     return doc, rel, text
 
 
