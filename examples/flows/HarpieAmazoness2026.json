@@ -1,0 +1,80 @@
+{
+  "schema": "ygo-flow/1",
+  "id": "harpie-amazoness-mainline",
+  "deck": "HarpieAmazoness2026",
+  "description": "HarpieAmazoness2026 主线路：亚马逊的叫声找件→华丽的分身爆展→铺亚马逊→战阶。",
+  "when": {
+    "turn_player": "you",
+    "phase_in": [
+      "Main1"
+    ]
+  },
+  "auto": {
+    "select_card": {
+      "count": "min",
+      "names": [
+        "鹰身女郎-华丽的分身-",
+        "亚马逊格斗战士-蹴杀之舞-",
+        "鹰身女郎-魅惑之舞-",
+        "亚马逊诅咒师-咒印之舞-",
+        "亚马逊战士长",
+        "亚马逊王女"
+      ]
+    },
+    "select_option": {
+      "index": 0
+    },
+    "select_effect_yn": {
+      "yes": true
+    },
+    "select_position": {
+      "position": "face_up_attack"
+    }
+  },
+  "steps": [
+    {
+      "op": "activate",
+      "card_id": 57312333,
+      "optional": true,
+      "note": "亚马逊的叫声：检索/堆墓亚马逊卡"
+    },
+    {
+      "op": "spsummon",
+      "card_id": 64972181,
+      "optional": true,
+      "note": "鹰身女郎-华丽的分身-：一卡爆展"
+    },
+    {
+      "op": "summon",
+      "card_id": 44618916,
+      "optional": true,
+      "note": "亚马逊格斗战士-蹴杀之舞-：盖鹰身女郎魔陷"
+    },
+    {
+      "op": "summon",
+      "card": "any",
+      "optional": true
+    },
+    {
+      "op": "battle",
+      "optional": true,
+      "note": "进战阶（若可）"
+    },
+    {
+      "op": "repeat",
+      "times": 4,
+      "steps": [
+        {
+          "op": "attack",
+          "card": "any",
+          "optional": true,
+          "note": "攻击力最高者优先（max_atk 默认）"
+        }
+      ]
+    },
+    {
+      "op": "end_battle",
+      "optional": true
+    }
+  ]
+}

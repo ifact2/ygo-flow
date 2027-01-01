@@ -1,0 +1,92 @@
+{
+  "schema": "ygo-flow/1",
+  "id": "raise-moon-mainline",
+  "deck": "RaiseMoon2026",
+  "description": "RaiseMoon2026 主线路：未眠之城/盈彩月夜之群星先排好抽卡顺序，再铺盈彩月夜下级，能斩杀先进战阶。",
+  "when": {
+    "turn_player": "you",
+    "phase_in": [
+      "Main1"
+    ]
+  },
+  "auto": {
+    "select_card": {
+      "count": "min",
+      "names": [
+        "盈彩月夜之帐 西艾萝",
+        "盈彩月夜之雅 卡萝尔",
+        "盈彩月夜之灯 库露雪",
+        "盈彩月夜之刃 希耶娜",
+        "盈彩月夜之翼 菈碧",
+        "盈彩月夜之朔 斯奎兹"
+      ]
+    },
+    "select_option": {
+      "index": 0
+    },
+    "select_effect_yn": {
+      "yes": true
+    },
+    "select_position": {
+      "position": "face_up_attack"
+    }
+  },
+  "steps": [
+    {
+      "op": "activate",
+      "card_id": 72978038,
+      "optional": true,
+      "note": "未眠之城的『盈彩月夜』：回1手再抽1"
+    },
+    {
+      "op": "activate",
+      "card_id": 46983930,
+      "optional": true,
+      "note": "盈彩月夜之群星：放卡组顶再抽"
+    },
+    {
+      "op": "summon",
+      "card_id": 75934716,
+      "optional": true,
+      "note": "盈彩月夜之帐 西艾萝"
+    },
+    {
+      "op": "summon",
+      "card_id": 11333460,
+      "optional": true,
+      "note": "盈彩月夜之雅 卡萝尔"
+    },
+    {
+      "op": "summon",
+      "card_id": 10611873,
+      "optional": true,
+      "note": "盈彩月夜之灯 库露雪"
+    },
+    {
+      "op": "summon",
+      "card": "any",
+      "optional": true
+    },
+    {
+      "op": "battle",
+      "optional": true,
+      "note": "进战阶（若可）"
+    },
+    {
+      "op": "repeat",
+      "times": 4,
+      "steps": [
+        {
+          "op": "attack",
+          "card": "any",
+          "optional": true,
+          "note": "攻击力最高者优先（max_atk 默认）"
+        }
+      ]
+    },
+    {
+      "op": "end_battle",
+      "optional": true
+    }
+  ]
+}

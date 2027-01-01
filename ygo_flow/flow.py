@@ -1,0 +1,3784 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 YgoPlayer contributors
+"""ygo-flow/1: declarative multi-step flow DSL, static validator and executor.
+
+A flow is plain JSON data (no arbitrary code).  Example:
+
+    {"schema": "ygo-flow/1", "id": "artmage-mainline", "deck": "Artmage2026",
+     "when": {"turn_player": "you", "phase_in": ["Main1"]},
+     "auto": {"select_card": {"count": "min", "names": ["..."]},
+              "select_option": {"index": 0}, "select_effect_yn": {"yes": true},
+              "select_position": {"position": "face_up_attack"}},
+     "steps": [{"op": "activate", "card_id": 74733322,
+               "follow": [{"op": "select_card", "count": "min"}]}]}
+
+The executor maps the *next* primitive step onto the legal offers of the
+current WindBot decision.  A mandatory step with no legal mapping (or a
+failing require/step condition, or a select_chain window the response policy
+does not cover) interrupts the flow: the controller asks the LLM for this
+decision and its answer may carry a new "flow" document (validated here).
+2026-12-31 hard rule: there is NO optional skipping.  A flow is a committed
+plan; a primitive step whose prompt/offer/condition does not apply interrupts
+the flow (runtime/dryrun reports the reason), it never silently skips ahead or
+declares the rest of the plan completed.  Everything unknown falls back to the
+existing per-decision LLM / WindBot fallback path via interrupt -> replan.
+"""
+import copy
+import json
+import math
+import re
+import sqlite3
+
+from . import policy as policy_engine
+
+SCHEMA = "ygo-flow/1"
+MAX_STEPS = 120
+MAX_DEPTH = 8
+MAX_LOOP = 20
+
+# --- cdb type bits (YGOSharp.OCGWrapper.Enums.CardType) ------------------
+T_MONSTER = 0x1
+T_SPELL = 0x2
+T_TRAP = 0x4
+T_FUSION = 0x40
+T_RITUAL = 0x80
+T_SYNCHRO = 0x2000
+T_SP_SUMMON = 0x2000000
+T_XYZ = 0x800000
+T_LINK = 0x4000000
+NOT_NORMAL_SUMMONABLE = (T_FUSION | T_RITUAL | T_SYNCHRO | T_SP_SUMMON | T_XYZ | T_LINK)
+
+STATE_CONDITIONS = set([
+    "turn_player", "phase_in", "you_field_empty", "opponent_field_empty",
+    "you_main_monster_empty", "opponent_main_monster_empty",
+    "opponent_wall_monster",
+    "opponent_nonwall_monster",
+    "chain_empty", "you_lp_gte", "you_lp_lte", "opponent_lp_gte", "opponent_lp_lte",
+    "you_hand_count_gte", "you_hand_count_lte", "opponent_monster_count_gte",
+    "opponent_monster_count_lte",
+    # 0.7.3.5 flow-library precondition guards (same semantics as policy._cond)
+    "you_gy_spell_count_gte", "you_gy_spell_count_lte",
+    "you_gy_count_gte", "opponent_gy_count_gte", "turn_gte", "turn_lte",
+    "you_deck_count_gte", "you_deck_count_lte",
+    "you_gy_names_any", "you_gy_spell_names_any", "you_hand_names_any",
+    "you_hand_names_all",
+    "you_extra_names_any", "you_field_names_any", "opponent_field_names_any",
+    "opponent_gy_names_any",
+])
+
+PRIMITIVE_OPS = set([
+    "summon", "spsummon", "activate", "set_monster", "set_spell", "reposition",
+    "battle", "attack", "mp2", "end_battle", "end",
+    "select_card", "effect_yes", "effect_no", "option", "position",
+    # 2026-12-31 explicit choices (user ruling): flow must be able to write
+    # where a card is placed, which card to chain, and an explicit pass.
+    "place", "chain", "chain_pass",
+    # 2026-12-31: scope/opponent execution, dryrun declaration.
+    "opponent", "announce",
+    # 2026-12-31 assert: declared expectation verified by dryrun/runtime.
+    "assert",
+    # 2027-01-01 phase anchor: `phase <name> { ... }` / `opp phase <name> { ... }`.
+    "phase",
+])
+
+# 2027-01-01 phase-anchor primitive.  Logical anchor names are the six phase
+# groups; obs.phase (WindBot Duel.Phase.ToString() / fork phaseNameOf) uses
+# the finer engine names, mapped here (Battle covers the whole battle phase).
+PHASE_ANCHOR_NAMES = ("Draw", "Standby", "Main1", "Battle", "Main2", "End")
+PHASE_OBS_NAMES = {
+    "Draw": ("Draw",),
+    "Standby": ("Standby",),
+    "Main1": ("Main1",),
+    "Battle": ("BattleStart", "BattleStep", "Damage", "DamageCal", "Battle",
+               "DamageCalculation", "BattlePhase"),
+    "Main2": ("Main2",),
+    "End": ("End",),
+}
+# Which own prompt is the decision surface of a phase anchor ("当前 prompt 是
+# 该阶段的决策面").  Battle also accepts select_chain so `phase Battle { chain
+# ... }` can anchor at a battle-phase chain window.
+PHASE_SURFACES = {
+    "Draw": ("select_chain",),
+    "Standby": ("select_chain",),
+    "Main1": ("select_idle",),
+    "Battle": ("select_battle", "select_chain"),
+    "Main2": ("select_idle",),
+    "End": ("select_chain",),
+}
+PHASE_ANCHOR_FIELDS = ("op", "phase", "steps", "owner", "on_mismatch", "note")
+
+
+def phase_anchor_of_obs(phase):
+    """Logical phase-anchor name for an obs.phase value (None if unknown)."""
+    p = str(phase or "")
+    if not p:
+        return None
+    for name in PHASE_ANCHOR_NAMES:
+        if p in PHASE_OBS_NAMES.get(name, ()):
+            return name
+    return None
+
+# 2026-12-31 assert predicates (flow DSL design notes, section 9).
+ASSERT_SIDES = ("you", "opponent")
+ASSERT_ZONES = ("hand", "monster_zones", "spell_zones", "graveyard",
+                "banished", "extra_deck", "field", "deck")
+ASSERT_POSITIONS = ("face_up_attack", "face_up_defense",
+                    "face_down_attack", "face_down_defense")
+ASSERT_CMPS = ("eq", "ne", "lt", "lte", "gt", "gte")
+ASSERT_BASE_STATS = (
+    "you_lp", "opponent_lp",
+    "you_hand_count", "opponent_hand_count",
+    "you_monster_count", "opponent_monster_count",
+    "you_spell_count", "opponent_spell_count",
+    "you_field_count", "opponent_field_count",
+    "you_graveyard_count", "opponent_graveyard_count",
+    "you_banished_count", "opponent_banished_count",
+    "you_deck_count", "opponent_deck_count",
+)
+ASSERT_STATS = ASSERT_BASE_STATS + tuple(s + "_delta" for s in ASSERT_BASE_STATS)
+ASSERT_MAX_EXPECT = 20
+ASSERT_MAX_DEPTH = 6
+_SIDE_ZH = {"you": "我方", "opponent": "对方"}
+_ZONE_ZH = {"hand": "手牌", "monster_zones": "怪兽区", "spell_zones": "魔陷区",
+            "graveyard": "墓地", "banished": "除外区", "extra_deck": "额外卡组",
+            "field": "场上", "deck": "卡组"}
+_POS_ZH = {"face_up_attack": "表侧攻击表示", "face_up_defense": "表侧守备表示",
+           "face_down_attack": "里侧攻击表示", "face_down_defense": "里侧守备表示"}
+CONTROL_OPS = set(["if", "while", "repeat", "branch", "normalize", "scope"])
+
+# The opponent action a `scope` block starts with (must be steps[0]).
+OPPONENT_MATCH_KINDS = (
+    "activate", "chain", "summon", "spsummon", "set_monster", "set_spell",
+    "reposition", "battle", "attack", "end_turn", "any",
+)
+SCOPE_MISMATCH_MODES = ("skip", "interrupt")
+
+# Which WindBot prompt each primitive op can answer.
+OP_PROMPTS = {
+    "summon": ("select_idle",), "spsummon": ("select_idle",),
+    # 0.7.3.7: activate also answers select_chain (pre-written self-chain combos).
+    "set_monster": ("select_idle",), "set_spell": ("select_idle",),
+    "reposition": ("select_idle",), "battle": ("select_idle",),
+    "end": ("select_idle",), "activate": ("select_idle", "select_battle", "select_chain"),
+    "attack": ("select_battle",), "mp2": ("select_battle",),
+    "end_battle": ("select_battle",),
+    # 2027-01-01: the same select_card step answers the engine's toggle-loop
+    # select_unselect_card prompt via a one-shot plan (try_execute).
+    "select_card": ("select_card", "select_unselect_card"),
+    "effect_yes": ("select_effect_yn", "select_yesno"),
+    "effect_no": ("select_effect_yn", "select_yesno"), "option": ("select_option",),
+    "position": ("select_position",),
+    # 2026-12-31 explicit select_place / select_chain answers.  `place` can
+    # name the zone/column/offer ordinal; `chain` names the card to chain and
+    # `chain_pass` is the explicit "do not chain" (no).
+    "place": ("select_place", "select_disfield"),
+    "chain": ("select_chain",), "chain_pass": ("select_chain",),
+    # dryrun answers announce_card; the live controller never receives this
+    # prompt (WindBot's own AI handles the real declaration), so the runtime
+    # skips `announce` steps.  `opponent` has no controller prompt at all.
+    "announce": ("announce_card",), "opponent": (),
+    # assert answers no prompt: it is a checkpoint evaluated at flow decision
+    # points (see try_execute) and never consumes a WindBot offer.
+    "assert": (),
+    # phase is an execution anchor, not a prompt answer: peek() resolves it
+    # and enters its steps; the anchor itself consumes no offer.
+    "phase": (),
+}
+AUTO_PROMPTS = ("select_card", "select_option", "select_effect_yn", "select_yesno",
+                "select_position", "select_chain")
+
+# 2026-12-31 parameter-omission family (user ruling): when the engine offers
+# exactly ONE legal answer for these prompts the answer is forced (a unique
+# option, or a yes/no prompt without a 'no' offer).  The flow step may then be
+# omitted entirely: the engine's settlement is automatic (auto/flow_auto).
+FORCED_SINGLE_PROMPTS = ("select_option", "select_effect_yn", "select_yesno")
+
+
+def auto_declared(auto, prompt):
+    """True when the flow's `auto` block explicitly declares a handler for prompt.
+
+    An explicit auto mapping is a written assertion: if it fails to map the
+    current offers the decision is NOT silently replaced by the forced-single
+    or mechanic fallback.
+    """
+    if not isinstance(auto, dict):
+        return False
+    if prompt == "select_card":
+        return isinstance(auto.get("select_card"), dict)
+    if prompt == "select_option":
+        return isinstance(auto.get("select_option"), dict)
+    if prompt in ("select_effect_yn", "select_yesno"):
+        return (isinstance(auto.get("select_effect_yn"), dict)
+                or isinstance(auto.get("select_yesno"), dict))
+    if prompt == "select_position":
+        return isinstance(auto.get("select_position"), dict)
+    if prompt == "select_chain":
+        return isinstance(auto.get("select_chain"), dict)
+    return False
+
+
+def forced_single_choice(prompt, offers):
+    """The engine-unique answer for a forced single-offer prompt, or None.
+
+    * select_option: exactly one legal option offer -> that offer id.
+    * select_effect_yn / select_yesno: the offer list has exactly one choice
+      (e.g. only 'yes', no 'no' offer) -> that choice.  When both yes/no exist
+      this is a real decision and returns None.
+    """
+    if prompt not in FORCED_SINGLE_PROMPTS:
+        return None
+    opts = [o for o in (offers or [])
+            if isinstance(o, dict) and o.get("id") is not None]
+    if len(opts) != 1:
+        return None
+    o = opts[0]
+    if prompt == "select_option":
+        if str(o.get("kind") or "") != "option":
+            return None
+        return [str(o.get("id"))]
+    # effect_yn / yesno: only a single yes/no offer is forced
+    if str(o.get("id")) not in ("yes", "no"):
+        return None
+    return [str(o.get("id"))]
+
+# 2026-12-31 minimal activation-resolution completeness.  These are the
+# modeled WindBot prompts that can be emitted while an activated card/effect
+# resolves (source: srvpro2 core-dryrun PROMPT_NAMES: select_card/select_chain/
+# select_effect_yn/select_option/select_position/select_place/select_tribute/
+# select_unselect_card/select_yesno/...).  select_card covers both
+# select_card and select_unselect_card (the latter via a one-shot toggle plan);
+# other prompts must be covered by a follow / auto map / explicit fallback.
+RESOLUTION_COVER_OPS = frozenset(("select_card", "effect_yes", "effect_no",
+                                  "option", "position", "place", "chain",
+                                  "chain_pass", "activate", "announce"))
+RESOLUTION_FALLBACK_MODES = frozenset(("auto", "steps", "replan"))
+# 2026-12-31: summon-type actions have the same settlement requirement as an
+# activate (trigger effects at the summon-success time point + opponent
+# response chain + chain cleared).  One shared action -> resolution verdict.
+ACTION_RESOLUTION_OPS = frozenset(("activate", "summon", "spsummon"))
+# Committed game actions.  A flow with none of these only answers prompts and
+# is rejected as a trivial single-step submission (single_step_flow).
+COMMITTED_ACTION_OPS = frozenset(("activate", "summon", "spsummon", "set_monster",
+                                  "set_spell", "reposition", "battle", "attack", "mp2",
+                                  "end_battle", "end"))
+
+# 0.7.13: pre-committed select_chain response plan (ygo-response-plan/1).
+# A flow (or an LLM answer's top-level "response_policy") declares which
+# optional chain windows deserve a response.  Anything not declared is
+# auto-passed without an LLM call (unlisted_auto_pass) -> no per-window
+# deliberation (round-07 9af3: 34 consecutive select_chain no's -> timeout).
+RESPONSE_SCHEMA = "ygo-response-plan/1"
+RESPONSE_MODES = ("auto_pass", "ask")
+RESPONSE_ACTIONS = ("respond", "pass", "ask", "dodge", "block")
+RESPONSE_TRIGGERS = (
+    "any", "opponent_search", "opponent_special_summon", "opponent_monster_effect",
+    "opponent_spell_trap_effect", "opponent_gy_effect", "opponent_effect_activate",
+    "opponent_attack", "opponent_draw", "own_combo", "own_effect", "own_response",
+    "on_targeted", "on_attack",
+)
+MAX_RESPONSE_WINDOWS = 40
+
+LLM_FLOW_HINT = (
+    "【flow 文件提交协议·3.0 文本】禁止在回答里内联 flow 文档：先用 flow_tool write 把 3.0 文本写入本局沙箱 "
+    "data/flow_work/<sid>/<path>.flow；compile 通过后最终 JSON 附 \"flow_file\":\"<沙箱相对路径 .flow>\"（flow_path 别名；.json 文件仍可兼容输入）。"
+    "【choice 可省·2027-01-01】flow-required 终稿的 choice 可省略：省略=自动从 flow 的可执行入口推导当前回答"
+    "（普通 flow 取第一步；phase 锚定取锚内首步；resume 取 resume 后第一条可执行步骤；按当前 prompt/offers 映射，推导失败带行号报错）；"
+    "写了=显式断言，必须与 flow 入口完全一致（不一致带行号报错）。非 flow 的应急单步仍必须写 choice。"
+    "【书写层·3.0】文件直接写执行语句（activate/summon/set_monster/set_spell/reposition/select_card/effect_yes|no/option/position/place/chain/chain_pass/assert/announce/attack/battle/mp2/end_battle/end/if/while/branch/return unknown/裸 resume）。"
+    "不要写 schema/id/deck/description/when/require，不要 steps { } 包裹，不要 repeat/note=，不要顶层 resume { }——这些已移除（写了带行号报错）。"
+    "解析后自动补 schema、id（.flow 文件名作 id 优先，否则内容哈希）、deck（编译/安装时取当前 deck）；没有 when/require=无条件。"
+    "安装/运行条件由经验脚本（exp_script）把关，flow 只写执行计划；步骤 when / if / while / branch 是执行期分支，不是安装条件。"
+    "可选 auto { ... } 机械应答默认：auto { select_card count=min names=[...]; select_option index=0; select_effect_yn yes=true; select_position position=face_up_attack; select_chain names=[...] }。"
+    "【哲学】flow=意图声明；经验脚本=可进化策略层（只在复盘 P6 修改、一局内版本恒定）；引擎=事实层。"
+    "【参数省略族·2026-12-31】省略=按引擎唯一合法值/经验默认/机械默认；写了=显式断言（写错带行号报错）："
+    "① select_card 的 count：引擎固定数量（min=max=1，通常 1）时省略（默认 1）；多选（min<max）才写 count=min|max|N（count=min 语义保留，省略=min）；写了 N 但 N 不在引擎 [min,max] 内 → step_no_legal_mapping 带行号（不再悄悄 clamp）。"
+    "② select_option/select_effect_yn/select_yesno 只有一个合法 offer（唯一 option，或只有 yes、无 no offer）→ 强制单 offer 自动结算（auto='forced_unique'），该提示本身不需要写步骤；写了 flow.auto 则该 auto 是断言，映射失败不回退到强制默认。"
+    "③ select_place / select_chain 窗口（己方回合以及有 active flow 的对方回合窗口）未写显式步骤时进入默认决策链：flow 显式步骤/auto/response/phase_policy > 置信度最高且经当前剩余 flow 真实编译验证的经验脚本默认（source=exp_default，事件带 flow_default_source/script/confidence/verified_by）> 机械默认（首个合法 place / 非 forced pass 或首个 forced；source=flow_auto，flow_default_source=mechanic）。compile/dryrun 与运行期同一条链。"
+    "④ 卡名（card/card_id/names）保留：它是意图与断言，不要省略；省略只针对引擎已确定的数量/唯一答案/位置/连锁。省略绝不绕过逐行动结算完整性（activate/summon/spsummon 仍需结算完成证据）。"
+    "【行动块】header 后可跟同级 cost { } / chain 卡名 { ... } / effect { ... }（含决策步骤必须写；全自动可省略）；结算顺序=嵌套顺序（chain 内 effect 先结算，外层 effect 后）。"
+    "chain 卡名 { ... } 是我方连锁（select_chain 的 chain offer）；opp chain 卡名 { ... } 是预期对手动作（编译 scope+opponent match；on_mismatch=skip|interrupt；对手 cost/effect 是假设，运行期不执行）。opp 只能加在动作头前。"
+    "【阶段锚定·2027-01-01】phase <name> { ... }（name=Draw/Standby/Main1/Battle/Main2/End，大小写不敏感，只能顶层语句序列；不能嵌进 if/while/branch/scope/chain/activate）是执行锚点不是安装条件；头不消耗 prompt，块内首步回答当前 prompt。匹配=我方回合+obs.phase 命中（Battle 覆盖 BattleStart/BattleStep/Damage/DamageCal/Battle）+当前 prompt 是该阶段决策面（Draw/Standby/End→select_chain；Main1/Main2→select_idle；Battle→select_battle/select_chain）；进入后块内步骤顺序执行。锚前中间 prompt 必须由前序块/auto/policy 覆盖，否则 phase_anchor_not_matched 中断→replan（不等待/不跳过）。"
+    "phase 块内带卡 chain（chain 卡名 { effect {...} }，非 chain_pass）或动作 op 才算已承诺结构；己方回合裸 chain 仍 single_step_flow 拒；空 phase 块 empty_phase_block 拒；phase 块内只有 pass/chain_pass/纯提示仍拒。锚定内带卡 chain 按逐行动结算（真实 dryrun 必须证明结算完成或合法未知截断；return unknown 作最后语句）。"
+    "【对方回合响应 flow·2027-01-01】对方回合的实质决策（手坑/诱发/连锁响应）也必须用 flow 表达连锁栈："
+    "写 chain 卡名 { effect { ... } }（要交的卡；可按连锁层写多个 chain 块），或 chain_pass（显式断言不连锁）。"
+    "flow 写了的层依次执行，没写的后续连锁层自动机械 pass（不再额外询问）；flow 打完即止。只有 policy 明确 ask 的窗口才进 LLM；"
+    "强制/唯一 offer 与只有 no 的窗口由确定性层直接回答。对方回合 authoring 是唯一允许顶层 chain 卡名 / chain_pass-only 短 flow 的场景"
+    "（它们是显式的手坑/不连锁断言，不是纯提示回答）；己方回合的 single_step_flow 规则不变。"
+    "opp phase Battle { chain 卡名 { effect {...} } }（可选参数 on_mismatch=skip|interrupt 直接写在 { 前，如 opp phase Battle on_mismatch=interrupt { ... }；不要写方括号）匹配对方进入该阶段的时点（obs-diff phase_enter，对手回合；dryrun 驱动对方转阶段；on_mismatch 默认 skip）。示例：phase Draw { chain 绚岚之见神 { effect { option 0 } } return unknown }。resume 可以写在 phase 块内。"
+    "【chain 块合法内容】cost {} / effect {} / chain / opp chain / pass / return unknown / 平级 place（+ 退出点 resume）。提示步骤（option/select_card/effect_yes/effect_no/position 等）不能裸写在 chain 块内——必须包进 effect { ... }（cost 步骤写进 cost { ... }）：正例 chain 卡 { effect { option 0 } }；反例 chain 卡 { option 0 } 会报 chain_unsupported_stmt（chain 块内不支持 'option'…提示步骤请写 effect { … }），这时改语句位置而不是调括号；只有真的缺 } 才报 text_unbalanced；编译器不会自动补 }。"
+    "【逐行动最小结算】每个 activate/summon/spsummon 必须各自推进到结算完成（回到 select_idle/select_battle/duel_end）：用 follow/后续步骤或 auto 覆盖 select_card/option/effect_yes/no/position/place/chain 等结算提示；"
+    "否则真实 dryrun 报 resolution_incomplete（带行号）。唯一合法提前结束是 return unknown（必须是最后一条可执行语句），且只有行动中已实际引入未知信息（抽卡身份/对方隐藏选择）才可截断；"
+    "引入未知后运行期在下一结算提示给一次 flow_continue 续写机会。没有单独的 cut/exit op。"
+    "【卡指称与消歧】优先级 card_id（密码）> card（精确卡名）> name_contains（子串列表）；card 不再做子串。"
+    "可选 zone=/location=（互斥）：hand/deck/monster(4)/spell(8)/field(=场上 12)/grave(16)/banished(32)/extra(64)/field_zone(256)/pendulum(512)；注意 place zone=field 是场地魔法区 256。place 落位只用场上位置：place 序号、place（省略=机械默认）或 zone=monster column=5|6（EMZ 格）；zone=extra(64) 是额外卡组选卡区域（select_card zone=extra 用），不能用于落位。"
+    "同名多张用 zone 限定或 index=N/offer=N（0 基：该步选择器+区域+文本过滤后的候选 offer 顺序；attack 先按 prefer 排序；select_card 用 index 时 count 必须为 1 或 min=1）。"
+    "无限定且命中候选数超过要消耗的数量 → compile/dryrun 出 card_ref_ambiguous warning（带行号，不失败，提示加 zone/index）；运行期按 offer 顺序取第一个/前 n 个并发 flow_card_ref_ambiguous 事件。"
+    "select_card [names] 是优先顺序+补足；names 元素可混写卡名字符串与整数 card_id（整数按 card_id 匹配，如 select_card [76072561] 或 [76072561, 闪刀姬=零露]）；auto 的 names 同规则。严格筛选写 card/card_id/name_contains 或 zone+index。"
+    "【select_unselect_card·2027-01-01】Link 素材/SelectSubGroup 等 select_unselect_card prompt 由现有 select_card 步骤回答（不新增 op）：写 `select_card [卡名或id...] count=N zone=...`；引擎按目标卡自动逐个 toggle（u:/us:，已选多出的会取消）并在满足 min/max 后自动 finish，这个多步状态由 flow 运行时内部记账，不需要写多个步骤。候选不足/条件不满足（比如目标卡不在 offers、finishable=false 且无法满足 min）会 step_no_legal_mapping 中断→replan；不要伪造 finish。`count=0` 表示空选择（有 cancel offer 发 cancel，否则 finish）。该 prompt 属结算提示，select_card 步骤必须被触发行动的 follow/后续步骤覆盖。"
+    "【续写·裸 resume】续写文件保持原语法，只在退出点位置写裸关键字 resume（不带 {}；全文件最多一个）。resume 之前=已执行上下文/骨架（不编译不重放；动作头 op+卡名链必须匹配上一段尾部行动链，否则 resume_skeleton_mismatch 带行号；上一段必须是合法未知截断 resolution_cut）。"
+    "resume 之后=可执行续写：按「当前块剩余→逐层出块后外层块后续（如外层 effect）→最外层新步骤」展开成扁平执行序列；三层嵌套（如 activate 交闪 → chain 连刀 → chain 零衣/见神）每层后续都可在原位重写并带 if 分叉。"
+    "resume 可以写在最外层、行动头 follow/chain 块内和 phase 块内；不能写在 if/while/branch/scope/opp 块内。续写从当前 prompt 接管，首步必须是当前 prompt 的答案（choice 可省略由入口推导；写了必须一致）；整个续写序列由真实 dryrun 从当前快照逐段校验（错位带源码行号）；按未知截断后的续写必须有引擎证明把中断行动推进到结算完成。"
+    "【校验/工具】错误带 1-based line/column/snippet/reason/code/step/path，按行修改 → compile/dryrun → 再提交。无法紧凑表达或旧 JSON 步骤（如 repeat）用 raw {...} 逃生口。"
+    "被中断/走完后继续用 flow_file 提交新计划（不要只给单步裸 choice；authoring 场景禁止裸 choice）。关键假设点写 assert id=... label=... expect=[...]（数值 {stat,cmp,value} / 卡区 {side,zone,card|card_id|name_contains,exists|count} / all/any/not）；真实 dryrun 失败 assert_failed 带行号，运行期失败/未知中断 replan。"
+    "阶段规划必须产出完整 flow（不是只写 phase_policy/plan 文本）：包含要发动的卡/动作及之后所有必然后续 prompt 的步骤，每个 activate/summon/spsummon 推进到结算完成。"
+    "【动态 resume·2027-01-01】库 flow 是纯计划模板（正文不写 resume）。同一模板要在当前中断点之后继续：最终 JSON 顶层写 \"resume\":true,\"entry\":\"<定位器>\"（flow_file 仍指同一模板/库 ref；不复制不改正文）。entry 优先写动作头/步骤选择器：activate/chain/summon/select_card/phase + 卡名（或 phase 名），同名第几个写 #N；精确兜底 path:steps[i].follow[j]。entry 等价于在该步前插入裸 resume：之前是已执行上下文（不执行、不核对更早前缀），之后按现有 resume 规则展开；首步必须回答当前 prompt/offers。若 entry 在 activate/chain/summon 的 effect/follow 内，只校验当前 chain/行动骨架：活动 flow 的 open_actions、obs.chain、当前 prompt 的 params.card、flow_resume_expect、本局执行回执必须能证明最内层动作仍在飞，否则 entry_skeleton_mismatch/entry_skeleton_unverified 硬拒；顶层 entry（空骨架）直接通过。resume:true 必须带 entry；正文已有 resume 时不要带 entry/resume:false（resume_marker_conflict）。完全匹配直接 library: ref 整份执行；缺卡/改步骤用 flow_tool write from_library 复制副本改 1-2 步；只换续写起点用动态 entry。先用 flow_tool compile/dryrun 传同样 resume/entry 预演（错误带 1-based 行号）。"
+)
+
+
+FLOW_TOOL_HINT = (
+    "【flow 工作文件工具 flow_tool（flow-authoring 时可用；决策工具循环里是 flow_write/flow_read/flow_list/flow_compile/flow_dryrun/flow_delete/flow_install）】"
+    "一次一个工具调用（把整个 JSON 作为回答）："
+    '{"flow_tool":{"tool":"write","path":"draft.flow","mode":"replace","content":"<3.0 裸正文文本>"}} / '
+    '{"flow_tool":{"tool":"write","path":"draft.flow","mode":"append_steps","steps":[...]}} / '
+    '{"flow_tool":"read","path":"draft.flow"} / {"flow_tool":"list"} / '
+    '{"flow_tool":"delete","path":"old.flow"} / '
+    '{"flow_tool":"compile","path":"draft.flow"} / {"flow_tool":"dryrun","path":"draft.flow"} → '
+    '返回结构化 errors，带 1-based 行号 line、出错片段 snippet、原因 reason 以及 step/path → 按行改文件 → 再 compile → '
+    '{"flow_tool":"install","path":"draft.flow"} 或最终答案附 "flow_file":"draft.flow"。'
+    "文件存 data/flow_work/<sid>/ 持久复用（跨回合可见，复盘也能读到）；新草稿写 .flow（3.0 裸正文，自动识别文本）；.json 仍可作兼容输入。"
+    "写前先 flow_tool list/read 查看本局已有草稿并复用/增量修改（同一文件可反复 compile）；被打回重试或 fallback 后重新进入 authoring 时，沙箱里的旧草稿仍在，不要无视已有文件从零重写。"
+    "路径只允许沙箱内相对 .json/.md/.flow，禁止 ../、绝对路径与盘符。"
+    "【省略与默认链】select_card 省略 count = 引擎固定数量（多选写 count=min|max|N；写了但超出 [min,max] 带行号失败）；唯一 option / 只有 yes 的 effect_yn|yesno 自动结算、无需步骤（flow.auto 显式映射是断言不回退）；未写 place/己方 chain 时：经验脚本默认（经同一 dryrun 编译验证，source=exp_default）> 机械默认（source=flow_auto）；compile/dryrun 的 default_chain 字段列出每次接管的 script/confidence/verified_by/尝试次数。"
+    "【卡牌契约·2027-01-01】写卡前/遇到连锁卡可用 flow_tool card_info 查契约：{\"flow_tool\":{\"tool\":\"card_info\",\"card\":\"卡名\"}}（也接受 id 密码）；返回 cost 是否选卡、effect 结算会问的 select_card/option/yes-no 顺序与候选范围、触发时点、校准状态；authoring 提示会附当前卡组核心卡紧凑摘要。"
+    "【留存 flow 只读+无注入】{\"flow_tool\":{\"tool\":\"library_list\"}} / {\"flow_tool\":{\"tool\":\"library_read\",\"ref\":\"library:<deck>/<id>\"}} 可读 app/flows 资产与当前 P6 库；执行留存 flow 必须显式提交 flow_file=\"library:<deck>\" 或 \"library:<deck>/<id>\"。"
+    "没有卡组默认 flow 的自动安装/注入：不写 chain/chain_pass 或 auto.select_chain 时己方 select_chain 窗口走机械默认（非 forced pass / 首个 forced），不会替你连锁；combo 要自己写 chain 并把连锁卡自己的结算选择写全（如交闪上连锁连刀，连刀要写送墓场上卡 + 额外卡组选闪刀姬两段 select_card）。"
+    "对方回合的 chain/chain_pass 必须写进 flow（对方回合窗口同样遵循 flow > policy/response/phase plan > 机械 pass/forced-first 的顺序；写了什么打什么，没写的层自动 pass）。"
+    "【flow_tool·动态 entry】{\"flow_tool\":{\"tool\":\"compile\"|\"dryrun\"|\"install\",\"path\":\"xxx.flow\",\"resume\":true,\"entry\":\"activate 卡名#1\"}} 可预演同一模板的动态续写；结果带 resume_entry{entry_resolved,skeleton,skeleton_verified,evidence,suffix_verified}，错误带行号。write 仍用 from_library/library_ref 复制副本（库模板只读）；compile/dryrun 不写库；最终提交仍用 flow_file + resume/entry。"
+    "【flow_tool·write 示例·from_library】{\"flow_tool\":{\"tool\":\"write\",\"path\":\"copy.flow\",\"from_library\":\"library:<deck>/<id>\"}}（不写 content：把库正文复制到沙箱，再只改缺失卡 1-2 步；别名 library_ref/copy/copy_from 同义；直接写 content 也可）。"
+    "【书写 skill·ygo-flow-dsl】主册随 flow_authoring 自动注入；完整语法/动作连锁/控制流/resume+entry/资产复用/真实排错见分册，按需在最终 JSON 附 \"load_skill\":\"ygo-flow-dsl-syntax\"（或 -actions / -control / -resume / -assets / -troubleshooting；下一轮注入；本次仍须给合法 flow_file）。卡指称优先写 card_id（数字密码，从 observation 的 id / 卡牌契约 / card_info 取）；用卡名时特殊字符（=、空格、括号、#）必须加双引号；select_card 与 auto 的 names= 也接受整数 card_id（整数按 card_id 匹配）；当前 prompt 是 select_unselect_card 时仍写 select_card（一次性目标选择，运行时自动 toggle→finish）。"
+)
+
+
+class FlowError(Exception):
+    def __init__(self, errors):
+        if isinstance(errors, str):
+            errors = [errors]
+        self.errors = [str(e)[:300] for e in errors]
+        Exception.__init__(self, "; ".join(self.errors[:8])[:800])
+
+
+class CardDB:
+    """Read-only view of WindBot cards.cdb (datas + texts), with a small cache."""
+
+    def __init__(self, path):
+        self.path = path
+        self._cache = {}
+
+    def _connect(self):
+        uri = "file:" + str(self.path).replace("\\", "/") + "?mode=ro"
+        return sqlite3.connect(uri, uri=True, timeout=5)
+
+    def get(self, cid):
+        try:
+            cid = int(cid)
+        except (TypeError, ValueError):
+            return None
+        if cid in self._cache:
+            return self._cache[cid]
+        info = None
+        try:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT d.id, t.name, d.type, d.atk, d.def, d.level "
+                    "FROM datas d LEFT JOIN texts t ON t.id = d.id WHERE d.id = ?",
+                    (cid,)).fetchone()
+            finally:
+                conn.close()
+            if row:
+                info = {"id": int(row[0]), "name": row[1] or "", "type": int(row[2] or 0),
+                        "atk": row[3], "def": row[4], "level": row[5]}
+        except Exception:
+            info = None
+        self._cache[cid] = info
+        return info
+
+    def by_name(self, name):
+        if not isinstance(name, str) or not name:
+            return None
+        try:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT id FROM texts WHERE name = ? LIMIT 1",
+                                   (name,)).fetchone()
+            finally:
+                conn.close()
+        except Exception:
+            return None
+        return self.get(row[0]) if row else None
+
+
+def type_tokens(raw_type):
+    raw = int(raw_type or 0)
+    out = []
+    for bit, name in ((T_MONSTER, "monster"), (T_SPELL, "spell"), (T_TRAP, "trap"),
+                      (T_FUSION, "fusion"), (T_RITUAL, "ritual"), (T_SYNCHRO, "synchro"),
+                      (T_XYZ, "xyz"), (T_LINK, "link"), (T_SP_SUMMON, "spsummon_only")):
+        if raw & bit:
+            out.append(name)
+    return out
+
+
+# ----------------------------------------------------------------------
+# Static validation (write-time)
+# ----------------------------------------------------------------------
+def _validate_when(when, where, errors):
+    if when is None:
+        return
+    if not isinstance(when, dict):
+        errors.append(where + " must be an object")
+        return
+    for k, v in when.items():
+        if k not in STATE_CONDITIONS:
+            errors.append(where + " has unsupported condition " + str(k))
+            continue
+        if k == "turn_player":
+            if v not in ("you", "opponent"):
+                errors.append(where + ".turn_player must be you/opponent")
+        elif k in ("phase_in", "you_gy_names_any", "you_gy_spell_names_any",
+                   "you_hand_names_any", "you_hand_names_all", "you_extra_names_any",
+                   "you_field_names_any", "opponent_field_names_any",
+                   "opponent_gy_names_any"):
+            if not isinstance(v, list) or not v or not all(isinstance(x, str) for x in v):
+                errors.append(where + "." + k + " must be a non-empty list of strings")
+        elif k in ("you_field_empty", "opponent_field_empty", "chain_empty",
+                   "you_main_monster_empty", "opponent_main_monster_empty",
+                   "opponent_wall_monster", "opponent_nonwall_monster"):
+            if not isinstance(v, bool):
+                errors.append(where + "." + k + " must be a bool")
+        else:
+            if isinstance(v, bool) or not isinstance(v, int):
+                errors.append(where + "." + k + " must be an int")
+
+
+_CARD_FIELDS = ("card", "card_id", "name_contains", "text_contains")
+
+# 2026-12-31 card-reference disambiguation.  A card reference is resolved in
+# this priority order: card_id (password) > card (exact name) > name_contains.
+# A step may further narrow matching offers with zone/location (engine
+# location) and finally pick a 0-based offer ordinal with index/offer.
+CARD_REF_OPS = frozenset(("activate", "chain", "summon", "spsummon", "set_monster",
+                          "set_spell", "reposition", "attack", "select_card"))
+CARD_DISAMBIG_FIELDS = ("zone", "location", "index", "offer")
+CARD_ZONE_ALIASES = {
+    "deck": 1, "hand": 2,
+    "monster": 4, "monster_zone": 4, "monster_zones": 4, "mzone": 4,
+    "spell": 8, "spell_zone": 8, "spell_zones": 8, "szone": 8, "spell_trap": 8,
+    "field": 12, "on_field": 12, "onfield": 12,
+    "grave": 16, "graveyard": 16, "gy": 16,
+    "banished": 32, "banish": 32, "removed": 32,
+    "extra": 64, "extra_deck": 64, "extra_zone": 64,
+    "field_zone": 256, "fzone": 256,
+    "pendulum": 512, "pendulum_zone": 512, "pzone": 512,
+}
+CARD_ZONE_VALUES = frozenset((1, 2, 4, 8, 12, 16, 32, 64, 256, 512))
+
+
+def card_zone_mask(value):
+    """Map a card-zone selector to an engine location mask, or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value in CARD_ZONE_VALUES else None
+    if isinstance(value, str):
+        k = value.strip().lower()
+        if k in CARD_ZONE_ALIASES:
+            return CARD_ZONE_ALIASES[k]
+        if k.isdigit():
+            n = int(k)
+            return n if n in CARD_ZONE_VALUES else None
+    return None
+
+
+def _validate_card_disambig(step, op, w, errors):
+    if op not in CARD_REF_OPS:
+        return
+    if "zone" in step and "location" in step:
+        errors.append(w + ": zone and location are aliases; use only one")
+    for key in ("zone", "location"):
+        if key in step and card_zone_mask(step.get(key)) is None:
+            errors.append(w + "." + key + " must be a card zone (hand/field/grave/deck/extra/"
+                          "banished/monster/spell/field_zone/pendulum) or an engine location int")
+    if "index" in step and "offer" in step:
+        errors.append(w + ": index and offer are aliases; use only one")
+    for key in ("index", "offer"):
+        if key in step:
+            v = step.get(key)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                errors.append(w + "." + key + " must be a non-negative int (0-based offer ordinal)")
+    if "name_contains" in step:
+        nc = step.get("name_contains")
+        if not isinstance(nc, list) or not nc or any(not isinstance(x, str) or not x for x in nc):
+            errors.append(w + ".name_contains must be a non-empty list of non-empty strings")
+
+
+def _step_offer_index(step):
+    for key in ("index", "offer"):
+        v = step.get(key) if isinstance(step, dict) else None
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            return v
+    return None
+
+
+def _obs_offer_zones(o, obs):
+    """Best-effort live zone resolution from the observation (offers built by
+    ExternalPilot carry no location): match controller/id/seq against the
+    visible side zones.  Returns a set of engine location masks."""
+    if not isinstance(obs, dict):
+        return set()
+    card = o.get("card") if isinstance(o.get("card"), dict) else {}
+    cid = card.get("id") if card.get("id") is not None else o.get("card_id")
+    seq = card.get("seq")
+    name = card.get("name")
+    ctrl = card.get("controller")
+    sides = [ctrl] if ctrl in ("you", "opponent") else ["you", "opponent"]
+    out = set()
+    for side in sides:
+        d = obs.get(side)
+        if not isinstance(d, dict):
+            continue
+        for key, mask in (("hand", 2), ("monster_zones", 4), ("spell_zones", 8),
+                          ("graveyard", 16), ("banished", 32), ("extra_deck", 64)):
+            arr = d.get(key)
+            if not isinstance(arr, list):
+                continue
+            for c in arr:
+                if not isinstance(c, dict):
+                    continue
+                ccid = c.get("id")
+                if cid is not None and ccid is not None and ccid != cid:
+                    continue
+                if cid is None:
+                    if not name or c.get("name") != name:
+                        continue
+                if seq is not None and c.get("seq") is not None and c.get("seq") != seq:
+                    continue
+                out.add(mask)
+                break
+    return out
+
+
+def card_offer_zones(o, obs=None):
+    """Engine locations of an offer's card (explicit location first, then obs)."""
+    if not isinstance(o, dict):
+        return set()
+    card = o.get("card") if isinstance(o.get("card"), dict) else {}
+    for holder in (o, card):
+        loc = holder.get("location")
+        if isinstance(loc, int) and not isinstance(loc, bool):
+            return {loc}
+    return _obs_offer_zones(o, obs)
+
+
+def zone_filter_matches(o, step, obs=None):
+    """True when the step's zone/location filter accepts this offer."""
+    sel = step.get("zone") if isinstance(step, dict) else None
+    if sel is None and isinstance(step, dict):
+        sel = step.get("location")
+    if sel is None:
+        return True
+    mask = card_zone_mask(sel)
+    if mask is None:
+        return False
+    return any((z & mask) for z in card_offer_zones(o, obs))
+
+
+def _has_card_selector(step):
+    if not isinstance(step, dict):
+        return False
+    if step.get("card_id") is not None:
+        return True
+    if isinstance(step.get("card"), str) and step.get("card") not in ("", "any"):
+        return True
+    if isinstance(step.get("name_contains"), list) and step.get("name_contains"):
+        return True
+    if isinstance(step.get("names"), list) and step.get("names"):
+        return True
+    if step.get("text_contains") or step.get("desc_contains"):
+        return True
+    return False
+
+
+def _ambiguity_warning(step, prompt, cands, want, obs=None, kind="card"):
+    """Warning for a card step that matches more offers than it will consume."""
+    if not isinstance(step, dict) or _step_offer_index(step) is not None:
+        return None
+    if not _has_card_selector(step):
+        return None
+    try:
+        want = int(want)
+    except Exception:
+        want = 1
+    if len(cands) <= max(1, want):
+        return None
+    shown = []
+    for o in cands[:6]:
+        nm = _offer_name(o) or "?"
+        zs = sorted(card_offer_zones(o, obs))
+        shown.append("%s(%s)" % (nm, o.get("id")) + ("[%s]" % ",".join(str(z) for z in zs) if zs else ""))
+    return {"code": "card_ref_ambiguous", "kind": kind,
+            "message": ("卡指称命中 %d 个 offer（需要 %d 个）：%s；未写 zone/location 或 index/offer，"
+                        "按 offer 顺序取前 %d 个。同名多张请加 zone=hand/field/grave... "
+                        "或 index=N（0 基 offer 序号）消歧" % (len(cands), want, "、".join(shown), want)),
+            "prompt": prompt, "candidates": [str(o.get("id")) for o in cands[:8]]}
+OP_EXTRA_FIELDS = {
+    "attack": ("prefer", "direct_only"),
+    "activate": ("desc_contains",),
+    "select_card": ("names", "count", "hint_name"),
+    "option": ("index",),
+    "position": ("position",),
+    # 2026-12-31 explicit select_place choice.  place = 0-based place-offer
+    # ordinal; zone/location + column/sequence + player filter the offer labels
+    # (选择区域 玩家N 位置L 格S); places = multi-select list of such selectors.
+    "place": ("place", "places", "zone", "location", "column", "sequence", "player"),
+    "chain": ("desc_contains",),
+}
+
+
+def obs_card_ids(obs):
+    """我方当前观测里已知的卡号（手牌/场上/墓地/额外卡组）。
+
+    静态校验的“卡属于当前可用池”不能只看 .ydk 卡组名册：场景固定起手
+    （如练习局注入的天声的服从）、被效果加入手牌/放到场上的卡同样合法。
+    真实 OCGCORE 快照推演仍是步骤合法性的最终权威。
+    """
+    ids = set()
+    if not isinstance(obs, dict):
+        return ids
+    you = obs.get("you")
+    if not isinstance(you, dict):
+        return ids
+    for key in ("hand", "monster_zones", "spell_zones", "graveyard",
+                "extra_deck", "banished", "deck"):
+        for card in (you.get(key) or []):
+            if not isinstance(card, dict):
+                continue
+            cid = card.get("id")
+            if isinstance(cid, int) and not isinstance(cid, bool):
+                ids.add(cid)
+    return ids
+
+
+def _check_card_ref(step, where, ctx, errors):
+    card_db = ctx.get("card_db")
+    deck_ids = ctx.get("deck_ids")
+    cid = step.get("card_id")
+    name = step.get("card")
+    info = None
+    if cid is not None:
+        if isinstance(cid, bool) or not isinstance(cid, int):
+            errors.append(where + ".card_id must be an int")
+            return None
+        if card_db is not None:
+            info = card_db.get(cid)
+            if info is None:
+                errors.append(where + ".card_id %s is not in cards.cdb" % cid)
+        if deck_ids is not None and cid not in deck_ids:
+            errors.append(where + ".card_id %s is not in the current deck" % cid)
+        if isinstance(name, str) and name != "any" and info is not None and info.get("name") != name:
+            errors.append(where + ".card says %r but card_id %s is %r" % (name, cid, info.get("name")))
+    elif isinstance(name, str) and name != "any":
+        if card_db is not None:
+            info = card_db.by_name(name)
+            if info is None:
+                errors.append(where + ".card %r is not in cards.cdb" % name)
+            elif deck_ids is not None and info.get("id") not in deck_ids:
+                errors.append(where + ".card %r (id %s) is not in the current deck" % (name, info.get("id")))
+    elif name is not None and not isinstance(name, str):
+        errors.append(where + ".card must be a string or \"any\"")
+    return info
+
+
+def _check_step_types(op, info, where, errors):
+    if info is None:
+        return
+    raw = int(info.get("type") or 0)
+    t = type_tokens(raw)
+    if op == "summon":
+        if not (raw & T_MONSTER):
+            errors.append(where + ": summon needs a monster, card is " + "/".join(t))
+        elif raw & NOT_NORMAL_SUMMONABLE:
+            errors.append(where + ": card is not normal summonable (" + "/".join(t) + "); use spsummon or the summoning effect")
+    elif op in ("spsummon", "set_monster", "attack"):
+        if not (raw & T_MONSTER):
+            errors.append(where + ": " + op + " needs a monster, card is " + "/".join(t))
+    elif op == "set_spell":
+        if not (raw & (T_SPELL | T_TRAP)):
+            errors.append(where + ": set_spell needs a spell/trap, card is " + "/".join(t))
+    elif op in ("activate", "chain"):
+        if not (raw & (T_MONSTER | T_SPELL | T_TRAP)):
+            errors.append(where + ": " + op + " needs a card with an effect")
+
+
+def _validate_assert_value(v, where, errors):
+    if isinstance(v, bool):
+        errors.append(where + " must be an int or a stat reference")
+        return
+    if isinstance(v, int):
+        return
+    if isinstance(v, dict):
+        for k in v:
+            if k not in ("stat", "at"):
+                errors.append(where + ": field %r not allowed for a value ref" % (k,))
+        if v.get("stat") not in ASSERT_BASE_STATS:
+            errors.append(where + ".stat must be a base assert stat (no _delta)")
+        if "at" in v and v.get("at") != "flow_start":
+            errors.append(where + ".at must be 'flow_start' when present")
+        return
+    errors.append(where + ' must be an int or a {"stat":...,"at":"flow_start"} ref')
+
+
+def _validate_assert_predicate(pred, where, ctx, errors, depth=0):
+    if depth > ASSERT_MAX_DEPTH:
+        errors.append(where + ": assertion nesting deeper than %d" % ASSERT_MAX_DEPTH)
+        return
+    if not isinstance(pred, dict):
+        errors.append(where + " must be an object")
+        return
+    keys = set(k for k in pred if k != "note")
+    groups = [k for k in ("all", "any", "not") if k in pred]
+    if groups:
+        if len(groups) != 1 or len(keys) != 1:
+            errors.append(where + ": a group predicate needs exactly one of all/any/not (plus optional note)")
+        for k in ("all", "any"):
+            if k not in pred:
+                continue
+            if not isinstance(pred[k], list) or not pred[k]:
+                errors.append(where + "." + k + " must be a non-empty list")
+            else:
+                for i, x in enumerate(pred[k]):
+                    _validate_assert_predicate(x, "%s.%s[%d]" % (where, k, i), ctx, errors, depth + 1)
+        if "not" in pred:
+            _validate_assert_predicate(pred["not"], where + ".not", ctx, errors, depth + 1)
+        return
+    if "stat" in pred:
+        for k in sorted(keys - set(("stat", "cmp", "value"))):
+            errors.append(where + ": field %r not allowed for a numeric predicate" % (k,))
+        if pred.get("stat") not in ASSERT_STATS:
+            errors.append(where + ".stat is not a known assert stat")
+        if pred.get("cmp") not in ASSERT_CMPS:
+            errors.append(where + ".cmp must be one of " + "/".join(ASSERT_CMPS))
+        if "value" not in pred:
+            errors.append(where + ".value is required")
+        else:
+            _validate_assert_value(pred.get("value"), where + ".value", errors)
+        return
+    if "zone" in pred or "side" in pred:
+        for k in sorted(keys - set(("side", "zone", "card", "card_id", "name_contains",
+                                    "position", "exists", "count"))):
+            errors.append(where + ": field %r not allowed for a card predicate" % (k,))
+        if pred.get("side") not in ASSERT_SIDES:
+            errors.append(where + ".side must be you/opponent")
+        if pred.get("zone") not in ASSERT_ZONES:
+            errors.append(where + ".zone must be one of " + "/".join(ASSERT_ZONES))
+        sel = [k for k in ("card", "card_id", "name_contains") if k in pred]
+        if len(sel) > 1:
+            errors.append(where + ": card/card_id/name_contains are mutually exclusive")
+        if "card" in pred:
+            if pred.get("card") == "any" or not isinstance(pred.get("card"), str) or not pred.get("card"):
+                errors.append(where + ".card must be a non-empty card name")
+            else:
+                _cctx = dict(ctx)
+                _cctx["deck_ids"] = None
+                _check_card_ref(pred, where, _cctx, errors)
+        if "card_id" in pred:
+            _cctx = dict(ctx)
+            _cctx["deck_ids"] = None
+            _check_card_ref(pred, where, _cctx, errors)
+        if "name_contains" in pred:
+            nc = pred.get("name_contains")
+            if not isinstance(nc, list) or not nc or not all(isinstance(x, str) and x for x in nc):
+                errors.append(where + ".name_contains must be a non-empty list of non-empty strings")
+        if "position" in pred:
+            if pred.get("position") not in ASSERT_POSITIONS:
+                errors.append(where + ".position is not a known position")
+            if pred.get("zone") not in ("monster_zones", "field"):
+                errors.append(where + ".position is only allowed for monster_zones/field")
+        if "exists" in pred and not isinstance(pred.get("exists"), bool):
+            errors.append(where + ".exists must be a bool")
+        if "count" in pred:
+            if "exists" in pred:
+                errors.append(where + ": exists and count are mutually exclusive")
+            cnt = pred.get("count")
+            if not isinstance(cnt, dict):
+                errors.append(where + ".count must be an object {cmp,value}")
+            else:
+                for k in cnt:
+                    if k not in ("cmp", "value"):
+                        errors.append(where + ".count: field %r not allowed" % (k,))
+                if cnt.get("cmp") not in ASSERT_CMPS:
+                    errors.append(where + ".count.cmp must be one of " + "/".join(ASSERT_CMPS))
+                v = cnt.get("value")
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                    errors.append(where + ".count.value must be a non-negative int")
+        return
+    errors.append(where + ": predicate must be numeric (stat), card (side+zone), or a group (all/any/not)")
+
+
+def _validate_assert_step(step, where, ctx, errors):
+    exp = step.get("expect")
+    if not isinstance(exp, list) or not exp:
+        errors.append(where + ".expect must be a non-empty list of predicates")
+        return
+    if len(exp) > ASSERT_MAX_EXPECT:
+        errors.append(where + ".expect has more than %d items" % ASSERT_MAX_EXPECT)
+    for i, pred in enumerate(exp):
+        _validate_assert_predicate(pred, "%s.expect[%d]" % (where, i), ctx, errors)
+
+
+# 2026-12-31 explicit select_place choice.  The real offers are built by the
+# engine/fork as {id:"place:N", kind:"place", label:"选择区域 玩家P 位置L 格S"} with
+# location 4=monster zone, 8=spell/trap zone (field/pendulum/extra zones use
+# their own engine constants).  The DSL accepts those engine semantics plus the
+# offer ordinal, so a flow authored before seeing the offers can still commit
+# to e.g. "the spell/trap zone in column 2".
+PLACE_ZONE_ALIASES = {
+    "monster": 4, "monster_zone": 4, "mzone": 4,
+    "spell": 8, "spell_zone": 8, "szone": 8, "spell_trap": 8,
+    "field": 256, "field_zone": 256, "fzone": 256,
+    "pendulum": 512, "pendulum_zone": 512, "pzone": 512,
+    "extra": 64, "extra_monster_zone": 64, "extra_zone": 64,
+}
+PLACE_ZONE_VALUES = (4, 8, 64, 256, 512)
+PLACE_SELECTOR_FIELDS = ("place", "zone", "location", "column", "sequence", "player")
+
+
+def place_zone_int(value):
+    """Map a zone selector (engine location int / alias string) to a location
+    int, or None when invalid.  4=MZONE, 8=SZONE, 64=EXTRA, 256=FZONE, 512=PZONE."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value in PLACE_ZONE_VALUES else None
+    if isinstance(value, str):
+        k = value.strip().lower()
+        if k in PLACE_ZONE_ALIASES:
+            return PLACE_ZONE_ALIASES[k]
+        if k.isdigit():
+            n = int(k)
+            return n if n in PLACE_ZONE_VALUES else None
+    return None
+
+
+def _validate_place_selector(sel, where, errors):
+    if not isinstance(sel, dict):
+        errors.append(where + " must be an object")
+        return
+    for k in sel:
+        if k not in PLACE_SELECTOR_FIELDS:
+            errors.append(where + ": field %r not allowed for place selector" % (k,))
+    if "place" in sel:
+        v = sel.get("place")
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            errors.append(where + ".place must be a non-negative int (0-based ordinal of the place offer)")
+    if "zone" in sel and "location" in sel:
+        errors.append(where + ": zone and location are aliases; use only one (zone=spell,column=2)")
+    for key in ("zone", "location"):
+        if key in sel and place_zone_int(sel.get(key)) is None:
+            errors.append(where + "." + key + " must be location 4=monster/8=spell/64=extra/256=field/512=pendulum "
+                          "or one of monster/spell/extra/field/pendulum")
+    if "column" in sel and "sequence" in sel:
+        errors.append(where + ": column and sequence are aliases; use only one")
+    for key in ("column", "sequence"):
+        if key in sel:
+            v = sel.get(key)
+            if isinstance(v, bool) or not isinstance(v, int) or not (0 <= v <= 6):
+                errors.append(where + "." + key + " must be an int 0..6 (zone column / sequence)")
+    if "player" in sel:
+        v = sel.get("player")
+        if isinstance(v, bool) or v not in (0, 1):
+            errors.append(where + ".player must be 0 or 1 (engine player number in the offer label)")
+
+
+def _validate_place_step(step, w, errors):
+    if "places" in step:
+        if any(k in step for k in PLACE_SELECTOR_FIELDS):
+            errors.append(w + ": places cannot be combined with place/zone/location/column/sequence/player")
+        pls = step.get("places")
+        if not isinstance(pls, list) or not pls:
+            errors.append(w + ".places must be a non-empty list of place selectors")
+        elif len(pls) > 10:
+            errors.append(w + ".places has more than 10 selectors")
+        else:
+            for i, sel in enumerate(pls):
+                _validate_place_selector(sel, "%s.places[%d]" % (w, i), errors)
+    else:
+        _validate_place_selector({k: step.get(k) for k in PLACE_SELECTOR_FIELDS if k in step},
+                                 w, errors)
+
+
+def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False):
+    if depth > MAX_DEPTH:
+        errors.append(where + ": nesting deeper than %d" % MAX_DEPTH)
+        return
+    if not isinstance(steps, list):
+        errors.append(where + " must be a list")
+        return
+    for i, step in enumerate(steps):
+        w = "%s[%d]" % (where, i)
+        if not isinstance(step, dict):
+            errors.append(w + " must be an object")
+            continue
+        op = step.get("op")
+        if op == "opponent":
+            # 2026-12-31: the opponent's action must start a scope block.
+            if not (allow_opponent and i == 0):
+                errors.append(
+                    w + ": opponent_not_at_scope_start: 对方执行语句必须位于 scope 块起始位置"
+                    " (scope.steps[0])，不能出现在根/其它作用域或块中间")
+            ctx["n"] = ctx.get("n", 0) + 1
+            if ctx["n"] > MAX_STEPS:
+                errors.append(w + ": more than %d steps" % MAX_STEPS)
+            for k in step:
+                if k not in ("op", "match", "note"):
+                    errors.append(w + ": field %r not allowed for op opponent" % k)
+            m = step.get("match")
+            if not isinstance(m, dict):
+                errors.append(w + ".match is required and must be an object")
+            else:
+                for k in m:
+                    if k not in ("kind", "card", "card_id", "name_contains",
+                                 "text_contains", "when", "note"):
+                        errors.append(w + ".match has unknown field %r" % k)
+                if m.get("kind") not in OPPONENT_MATCH_KINDS:
+                    errors.append(w + ".match.kind must be one of " + "/".join(OPPONENT_MATCH_KINDS))
+                _validate_when(m.get("when"), w + ".match.when", errors)
+                if any(k in m for k in ("card", "card_id", "name_contains", "text_contains")):
+                    _mctx = dict(ctx)
+                    _mctx["deck_ids"] = None  # opponent cards are not from our deck
+                    _check_card_ref(m, w + ".match", _mctx, errors)
+            continue
+        if op == "phase":
+            # 2027-01-01 phase anchor.  Only a top-level sequence step; an
+            # execution anchor (matched against obs.phase + the current prompt
+            # surface), NOT an install condition (when stays step-level).
+            for k in step:
+                if k not in PHASE_ANCHOR_FIELDS:
+                    errors.append(w + ": field %r not allowed for op phase" % k)
+            _name = step.get("phase")
+            if _name not in PHASE_ANCHOR_NAMES:
+                errors.append(w + ".phase: phase_name_invalid: phase 必须是 "
+                              + "/".join(PHASE_ANCHOR_NAMES))
+            _owner = step.get("owner") or "you"
+            if _owner not in ("you", "opponent"):
+                errors.append(w + ".owner must be you/opponent")
+            _mm = step.get("on_mismatch")
+            if _mm is not None and _mm not in SCOPE_MISMATCH_MODES:
+                errors.append(w + ".on_mismatch must be one of " + "/".join(SCOPE_MISMATCH_MODES))
+            elif _mm not in (None, "skip") and _owner != "opponent":
+                errors.append(w + ".on_mismatch is only allowed for opp phase")
+            if "note" in step and not isinstance(step.get("note"), str):
+                errors.append(w + ".note must be a string")
+            if not re.match(r"^steps\[\d+\]$", str(w or "")):
+                errors.append(w + ": phase_not_allowed_here: phase 块只能写在顶层语句序列"
+                                  "（首期不支持 if/while/branch/chain/activate/scope/opp 内嵌套）")
+            ctx["n"] = ctx.get("n", 0) + 1
+            if ctx["n"] > MAX_STEPS:
+                errors.append(w + ": more than %d steps" % MAX_STEPS)
+            _steps = step.get("steps")
+            if not isinstance(_steps, list) or not _steps:
+                errors.append(w + ".steps: empty_phase_block: phase 块不能为空"
+                                  "（至少写一条可执行语句；只有 chain_pass/纯提示仍会被 plan_shape 拒绝）")
+            else:
+                _walk_steps(_steps, w + ".steps", ctx, errors, depth + 1)
+            continue
+        if op == "scope":
+            for k in step:
+                if k not in ("op", "steps", "on_mismatch", "when", "note", "opponent_plan"):
+                    errors.append(w + ": field %r not allowed for op scope" % k)
+            _validate_when(step.get("when"), w + ".when", errors)
+            if step.get("on_mismatch", "skip") not in SCOPE_MISMATCH_MODES:
+                errors.append(w + ".on_mismatch must be one of " + "/".join(SCOPE_MISMATCH_MODES))
+            if not isinstance(step.get("steps"), list) or not step.get("steps"):
+                errors.append(w + ".steps must be a non-empty list")
+            else:
+                _walk_steps(step.get("steps"), w + ".steps", ctx, errors, depth + 1,
+                            allow_opponent=True)
+            continue
+        if op in CONTROL_OPS:
+            if op == "if":
+                _validate_when(step.get("when"), w + ".when", errors)
+                for key in ("then", "else"):
+                    if key in step:
+                        _walk_steps(step.get(key), w + "." + key, ctx, errors, depth + 1)
+                if "then" not in step:
+                    errors.append(w + ": if needs a then branch")
+            elif op == "while":
+                _validate_when(step.get("when"), w + ".when", errors)
+                if not step.get("when"):
+                    errors.append(w + ": while needs a when condition")
+                if not isinstance(step.get("max_iters"), int) or isinstance(step.get("max_iters"), bool) \
+                        or not (1 <= step.get("max_iters", 0) <= MAX_LOOP):
+                    errors.append(w + ": while needs max_iters 1..%d" % MAX_LOOP)
+                _walk_steps(step.get("steps"), w + ".steps", ctx, errors, depth + 1)
+            elif op == "repeat":
+                if not isinstance(step.get("times"), int) or isinstance(step.get("times"), bool) \
+                        or not (1 <= step.get("times", 0) <= MAX_LOOP):
+                    errors.append(w + ": repeat needs times 1..%d" % MAX_LOOP)
+                _walk_steps(step.get("steps"), w + ".steps", ctx, errors, depth + 1)
+            elif op == "branch":
+                cases = step.get("cases")
+                if not isinstance(cases, list) or not cases:
+                    errors.append(w + ": branch needs a non-empty cases list")
+                else:
+                    for ci, case in enumerate(cases):
+                        if not isinstance(case, dict):
+                            errors.append(w + ".cases[%d] must be an object" % ci)
+                            continue
+                        if "when" in case:
+                            _validate_when(case.get("when"), "%s.cases[%d].when" % (w, ci), errors)
+                        if not isinstance(case.get("steps"), list) or not case.get("steps"):
+                            errors.append(w + ".cases[%d].steps must be a non-empty list" % ci)
+                        else:
+                            _walk_steps(case.get("steps"), "%s.cases[%d].steps" % (w, ci), ctx, errors, depth + 1)
+                if "default" in step:
+                    if not isinstance(step.get("default"), list):
+                        errors.append(w + ".default must be a list")
+                    else:
+                        _walk_steps(step.get("default"), w + ".default", ctx, errors, depth + 1)
+            else:  # normalize = explicit join/归一化 marker (no-op at runtime)
+                for k in step:
+                    if k not in ("op", "note", "flow_id", "anchor"):
+                        errors.append(w + ": field %r not allowed for op normalize" % k)
+                for k in ("note", "flow_id", "anchor"):
+                    if k in step and not isinstance(step.get(k), str):
+                        errors.append(w + "." + k + " must be a string")
+            continue
+        if op not in PRIMITIVE_OPS:
+            errors.append(w + ": unknown op %r" % (op,))
+            continue
+        ctx["n"] = ctx.get("n", 0) + 1
+        if ctx["n"] > MAX_STEPS:
+            errors.append(w + ": more than %d steps" % MAX_STEPS)
+        allowed = set(["op", "optional", "when", "note", "card", "card_id",
+                       "name_contains", "text_contains"])
+        allowed.update(OP_EXTRA_FIELDS.get(op, ()))
+        if op in CARD_REF_OPS:
+            allowed.update(CARD_DISAMBIG_FIELDS)
+        allowed.add("follow")
+        allowed.add("prompt_only")
+        allowed.add("critical")
+        if op == "assert":
+            allowed.update(("id", "label", "expect"))
+        if op in ("activate", "summon", "spsummon", "set_monster", "set_spell",
+                  "reposition"):
+            allowed.add("resolution_fallback")
+        if op not in ("summon", "spsummon", "set_monster", "set_spell", "reposition",
+                      "attack", "activate", "announce", "chain", "select_card"):
+            allowed.discard("card")
+            allowed.discard("card_id")
+            allowed.discard("name_contains")
+            allowed.discard("text_contains")
+        if op == "select_card":
+            allowed.discard("text_contains")
+        for k in step:
+            if k not in allowed:
+                errors.append(w + ": field %r not allowed for op %s" % (k, op))
+        if "optional" in step and not isinstance(step["optional"], bool):
+            errors.append(w + ".optional must be a bool")
+        if "critical" in step and not isinstance(step["critical"], bool):
+            errors.append(w + ".critical must be a bool")
+        if "resolution_fallback" in step:
+            _rfb = step.get("resolution_fallback")
+            if isinstance(_rfb, str):
+                if _rfb not in RESOLUTION_FALLBACK_MODES:
+                    errors.append(w + ".resolution_fallback must be one of " +
+                                  "/".join(sorted(RESOLUTION_FALLBACK_MODES)))
+            elif isinstance(_rfb, dict):
+                if _rfb.get("mode") not in RESOLUTION_FALLBACK_MODES:
+                    errors.append(w + ".resolution_fallback.mode must be one of " +
+                                  "/".join(sorted(RESOLUTION_FALLBACK_MODES)))
+            else:
+                errors.append(w + ".resolution_fallback must be a mode string or object")
+        _validate_when(step.get("when"), w + ".when", errors)
+        _validate_card_disambig(step, op, w, errors)
+        if op == "assert":
+            if "id" in step and (not isinstance(step.get("id"), str) or not step.get("id")):
+                errors.append(w + ".id must be a non-empty string")
+            if "label" in step and (not isinstance(step.get("label"), str) or not step.get("label")):
+                errors.append(w + ".label must be a non-empty string")
+            _validate_assert_step(step, w, ctx, errors)
+        if op == "announce":
+            if not any(k in step for k in ("card", "card_id")):
+                errors.append(w + ": announce needs card or card_id (the declared card name)")
+        info = None
+        if any(k in step for k in ("card", "card_id")):
+            _rctx = ctx
+            if op == "announce":
+                # a declared card may be outside our deck (it is looked up in
+                # the opponent's hidden deck); only require cards.cdb identity.
+                _rctx = dict(ctx)
+                _rctx["deck_ids"] = None
+            info = _check_card_ref(step, w, _rctx, errors)
+        elif op in ("attack", "activate"):
+            pass  # no selector: "any" is allowed
+        _check_step_types(op, info, w, errors)
+        if op == "attack":
+            if step.get("prefer") not in (None, "max_atk", "min_atk", "first"):
+                errors.append(w + ".prefer must be max_atk/min_atk/first")
+            if "direct_only" in step and not isinstance(step["direct_only"], bool):
+                errors.append(w + ".direct_only must be bool")
+        if op == "select_card":
+            if "names" in step and any(k in step for k in ("card", "card_id", "name_contains")):
+                errors.append(w + ": select_card cannot combine names with card/card_id/name_contains")
+            if ("index" in step or "offer" in step) and step.get("count", "min") not in (1, "min"):
+                errors.append(w + ": index/offer selects exactly one offer; count must be 1 or min")
+            cnt = step.get("count", "min")
+            if cnt not in ("min", "max") and (isinstance(cnt, bool) or not isinstance(cnt, int)):
+                errors.append(w + ".count must be min, max or an int")
+            if "names" in step and (not isinstance(step["names"], list)
+                                    or not all(isinstance(x, str)
+                                               or (isinstance(x, int) and not isinstance(x, bool))
+                                               for x in step["names"])):
+                errors.append(w + ".names must be a list of card names (strings) and/or card_id integers")
+        if op == "option":
+            if isinstance(step.get("index"), bool) or not isinstance(step.get("index"), int) \
+                    or step.get("index", -1) < 0:
+                errors.append(w + ".option needs a non-negative int index")
+        if op == "position":
+            if step.get("position") not in ("face_up_attack", "face_up_defense",
+                                            "face_down_attack", "face_down_defense"):
+                errors.append(w + ".position is not a known position")
+        if op == "place":
+            _validate_place_step(step, w, errors)
+        if "prompt_only" in step:
+            _pov = step.get("prompt_only")
+            if not isinstance(_pov, list) or not _pov or not all(isinstance(x, str) for x in _pov):
+                errors.append(w + ".prompt_only must be a non-empty list of prompt names")
+        if "follow" in step:
+            if not isinstance(step.get("follow"), list) or not step.get("follow"):
+                errors.append(w + ".follow must be a non-empty list of steps")
+            else:
+                _walk_steps(step.get("follow"), w + ".follow", ctx, errors, depth + 1)
+
+
+def _validate_auto(auto, errors):
+    if auto is None:
+        return
+    if not isinstance(auto, dict):
+        errors.append("auto must be an object")
+        return
+    for k in auto:
+        if k not in AUTO_PROMPTS:
+            errors.append("auto has unsupported prompt " + str(k))
+    sc = auto.get("select_card")
+    if sc is not None:
+        if not isinstance(sc, dict):
+            errors.append("auto.select_card must be an object")
+        else:
+            for x in sc:
+                if x not in ("count", "names", "hint_name"):
+                    errors.append("auto.select_card has unknown field " + str(x))
+            cnt = sc.get("count", "min")
+            if cnt not in ("min", "max") and (isinstance(cnt, bool) or not isinstance(cnt, int)):
+                errors.append("auto.select_card.count must be min, max or int")
+            if "names" in sc and (not isinstance(sc["names"], list)
+                                  or not all(isinstance(x, str)
+                                             or (isinstance(x, int) and not isinstance(x, bool))
+                                             for x in sc["names"])):
+                errors.append("auto.select_card.names must be a list of card names and/or card_id integers")
+    sch = auto.get("select_chain")
+    if sch is not None and isinstance(sch, dict) and "names" in sch:
+        if not isinstance(sch["names"], list) or not all(
+                isinstance(x, str) or (isinstance(x, int) and not isinstance(x, bool))
+                for x in sch["names"]):
+            errors.append("auto.select_chain.names must be a list of card names and/or card_id integers")
+    opt = auto.get("select_option")
+    if opt is not None and (not isinstance(opt, dict) or isinstance(opt.get("index"), bool)
+                            or not isinstance(opt.get("index"), int)):
+        errors.append("auto.select_option needs an int index")
+    yn = auto.get("select_effect_yn")
+    if yn is not None and (not isinstance(yn, dict) or not isinstance(yn.get("yes"), bool)):
+        errors.append("auto.select_effect_yn needs {\"yes\": bool}")
+    yn2 = auto.get("select_yesno")
+    if yn2 is not None and (not isinstance(yn2, dict) or not isinstance(yn2.get("yes"), bool)):
+        errors.append("auto.select_yesno needs {\"yes\": bool}")
+    pos = auto.get("select_position")
+    if pos is not None and (not isinstance(pos, dict)
+                            or pos.get("position") not in ("face_up_attack", "face_up_defense",
+                                                           "face_down_attack", "face_down_defense")):
+        errors.append("auto.select_position.position is invalid")
+
+
+# 0.7.44b: default own-chain handtrap guard list (used when a response plan has
+# no explicit handtrap_names, e.g. after an LLM response_policy patch).
+DEFAULT_HANDTRAP_NAMES = (
+    "灰流丽", "增殖的G", "小丑与锁鸟", "幽鬼兔", "屋敷童", "欢聚友伴·茸茸长尾山雀",
+)
+
+
+def _response_window_cards(w):
+    if not isinstance(w, dict):
+        return []
+    cards = w.get("cards")
+    if cards is None and isinstance(w.get("card"), str):
+        cards = [w.get("card")]
+    if not isinstance(cards, list):
+        return []
+    return [str(c) for c in cards if isinstance(c, str) and c]
+
+
+def normalize_response_plan(plan):
+    """Tolerate LLM spelling/shape aliases before validation (0.7.48 m32).
+
+    Observed: top-level 'handtraps' instead of 'handtrap_names'; 'windows'
+    given as an object instead of a list.  Coerce both so the LLM's intent is
+    not rejected on a spelling difference.  Unknown fields still error.
+    """
+    if not isinstance(plan, dict):
+        return plan
+    out = dict(plan)
+    if "handtraps" in out and "handtrap_names" not in out:
+        out["handtrap_names"] = out.pop("handtraps")
+    if isinstance(out.get("windows"), dict):
+        ws = []
+        for k, v in (out.get("windows") or {}).items():
+            if isinstance(v, dict):
+                x = dict(v)
+                x.setdefault("id", k)
+                ws.append(x)
+            elif isinstance(v, list):
+                for it in v:
+                    if isinstance(it, dict):
+                        x = dict(it)
+                        x.setdefault("id", k)
+                        ws.append(x)
+        out["windows"] = ws
+    return out
+
+
+def response_plan_errors(plan, where="response"):
+    """Structured validation errors for a ygo-response-plan/1 document."""
+    plan = normalize_response_plan(plan)
+    errors = []
+    if not isinstance(plan, dict):
+        return [where + " must be an object"]
+    for k in plan:
+        if k not in ("schema", "mode", "windows", "note", "turn", "handtrap_names"):
+            errors.append(where + " has unknown field " + str(k))
+    _htn = plan.get("handtrap_names")
+    if _htn is not None:
+        if (not isinstance(_htn, list) or len(_htn) > 50
+                or any((not isinstance(x, str)) or (not x) or len(x) > 80 for x in _htn)):
+            errors.append(where + ".handtrap_names must be a list of <=50 non-empty strings (<=80 chars)")
+    if plan.get("schema") not in (None, RESPONSE_SCHEMA):
+        errors.append(where + ".schema must be " + repr(RESPONSE_SCHEMA))
+    if plan.get("mode", "auto_pass") not in RESPONSE_MODES:
+        errors.append(where + ".mode must be one of " + "/".join(RESPONSE_MODES))
+    if "turn" in plan and (isinstance(plan.get("turn"), bool)
+                            or not isinstance(plan.get("turn"), int)):
+        errors.append(where + ".turn must be an int")
+    if "note" in plan and (not isinstance(plan.get("note"), str)
+                            or len(plan.get("note")) > 400):
+        errors.append(where + ".note must be a string <= 400 chars")
+    windows = plan.get("windows")
+    if not isinstance(windows, list):
+        errors.append(where + ".windows must be a list")
+        return errors
+    if len(windows) > MAX_RESPONSE_WINDOWS:
+        errors.append(where + ": too many windows (max %d)" % MAX_RESPONSE_WINDOWS)
+    seen = set()
+    for i, w in enumerate(windows):
+        ww = "%s.windows[%d]" % (where, i)
+        if not isinstance(w, dict):
+            errors.append(ww + " must be an object")
+            continue
+        for k in w:
+            if k not in ("id", "action", "cards", "card", "trigger", "when", "note", "responds_to"):
+                errors.append(ww + " has unknown field " + str(k))
+        wid = w.get("id")
+        if not isinstance(wid, str) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$", wid or ""):
+            errors.append(ww + ".id must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+        elif wid in seen:
+            errors.append(ww + ".id duplicate: " + wid)
+        else:
+            seen.add(wid)
+        if w.get("action") not in RESPONSE_ACTIONS:
+            errors.append(ww + ".action must be one of " + "/".join(RESPONSE_ACTIONS))
+        cards = _response_window_cards(w)
+        if not cards:
+            errors.append(ww + " needs a non-empty cards list")
+        elif any(len(c) > 80 for c in cards):
+            errors.append(ww + ".cards entries must be <= 80 chars")
+        if "trigger" in w and w.get("trigger") not in RESPONSE_TRIGGERS:
+            errors.append(ww + ".trigger must be one of " + "/".join(RESPONSE_TRIGGERS))
+        if "responds_to" in w:
+            _rt = w.get("responds_to")
+            if not isinstance(_rt, list) or not _rt or not all(isinstance(x, str) and x for x in _rt):
+                errors.append(ww + ".responds_to must be a non-empty list of strings")
+        if "when" in w:
+            _validate_when(w.get("when"), ww + ".when", errors)
+        if "note" in w and (not isinstance(w.get("note"), str)
+                             or len(w.get("note")) > 300):
+            errors.append(ww + ".note must be a string <= 300 chars")
+    return errors
+
+
+def validate_response_plan(plan, where="response"):
+    errs = response_plan_errors(plan, where)
+    if errs:
+        raise FlowError(errs)
+    return plan
+
+
+def evaluate_response_plan(plan, prompt, params, offers, obs):
+    """Evaluate a pre-committed response plan on a select_chain window.
+
+    Returns {decision: respond|pass|ask, choice, rule_id, ...} or None
+    (no matching window and mode != auto_pass -> caller asks the LLM).
+    any_forced=true is never auto-passed.
+    """
+    if not isinstance(plan, dict) or prompt != "select_chain":
+        return None
+    params = params or {}
+    if bool(params.get("any_forced")):
+        return None
+    offers = [o for o in (offers or []) if isinstance(o, dict)]
+    ids = set(str(o.get("id")) for o in offers)
+    chain_offers = [o for o in offers
+                    if str(o.get("kind") or "") == "chain" and str(o.get("id")) != "no"]
+    for w in plan.get("windows") or []:
+        if not isinstance(w, dict):
+            continue
+        when = w.get("when") or {}
+        if when and not check_when(when, obs or {}):
+            continue
+        _rt = w.get("responds_to")
+        if _rt:
+            _chain = [str(x) for x in ((obs or {}).get("chain") or [])]
+            if not any(any(str(s) in c for s in _rt) for c in _chain):
+                continue
+        _trg = w.get("trigger")
+        if _trg == "on_attack":
+            if (obs or {}).get("turn_player") != "opponent" or "battle" not in str((obs or {}).get("phase") or "").lower():
+                continue
+        elif _trg == "on_targeted":
+            if (obs or {}).get("turn_player") != "opponent" or not ((obs or {}).get("chain") or []):
+                continue
+        cards = _response_window_cards(w)
+        if not cards:
+            continue
+        matched = []
+        for o in chain_offers:
+            nm = _offer_name(o)
+            if nm and any(nm == c or c in nm for c in cards):
+                matched.append(o)
+        if not matched:
+            continue
+        action = w.get("action") or "respond"
+        reason = str(w.get("note") or "")[:200]
+        # 0.7.44 F5: never auto-respond with one of our HANDTRAPS to our own
+        # chain link (round-31 c809 T1: own-combo window responded 幽鬼兔 to our
+        # own 闪刀姬=零露 effect and destroyed our own card).  chain_owners is
+        # aligned with obs.chain (new in 0.7.44 ExternalPilot); an old obs without
+        # it keeps the previous behaviour.
+        if action in ("respond", "dodge", "block") and matched:
+            _owners = (obs or {}).get("chain_owners")
+            # 0.7.44b/c: LLM-authored response_policy replaces the plan and does
+            # not carry handtrap_names (round-32 2116 T10 still auto-responded
+            # 屋敷童 to our own 双纽闪门 because the field was missing).  Never
+            # let a rewritten plan shrink or drop the default guard list.
+            _ht_plan = plan.get("handtrap_names")
+            _ht = list(DEFAULT_HANDTRAP_NAMES)
+            if isinstance(_ht_plan, list):
+                _ht = list(dict.fromkeys([str(x) for x in _ht_plan] + _ht))
+            if isinstance(_owners, list) and _owners and isinstance(_ht, list):
+                _top = str(_owners[-1] or "")
+                if _top == "you":
+                    _ht_set = [str(h) for h in _ht if isinstance(h, str) and h]
+                    _kept = []
+                    for _o in matched:
+                        _nm = _offer_name(_o)
+                        if _nm and any(h == _nm or h in _nm for h in _ht_set):
+                            continue
+                        _kept.append(_o)
+                    matched = _kept
+                    if not matched:
+                        continue
+        if action == "pass":
+            if "no" in ids:
+                return {"decision": "pass", "choice": ["no"], "rule_id": w.get("id"),
+                        "reason": reason, "trigger": w.get("trigger") or ""}
+            continue
+        if action == "ask":
+            return {"decision": "ask", "rule_id": w.get("id"), "reason": reason,
+                    "choice": None}
+        return {"decision": "respond", "choice": [str(matched[0].get("id"))],
+                "rule_id": w.get("id"), "card": _offer_name(matched[0]),
+                "action": action,
+                "reason": reason, "trigger": w.get("trigger") or ""}
+    if str(plan.get("mode") or "auto_pass") == "auto_pass" and "no" in ids:
+        return {"decision": "pass", "choice": ["no"], "rule_id": "unlisted_auto_pass",
+                "reason": "offer not in response plan whitelist -> auto pass"}
+    return None
+
+
+def response_plan_lines(plan, source=None, prompt=None):
+    """Compact prompt block describing the active response plan."""
+    lines = []
+    if not isinstance(plan, dict):
+        return lines
+    wins = plan.get("windows") or []
+    lines.append("响应策略 response_policy source=%s mode=%s windows=%d" % (
+        source or "?", plan.get("mode", "auto_pass"), len(wins)))
+    for w in wins[:10]:
+        if not isinstance(w, dict):
+            continue
+        cs = ",".join(_response_window_cards(w)[:4])
+        lines.append("- %s [%s] cards=%s trigger=%s when=%s%s" % (
+            w.get("id"), w.get("action"), cs, w.get("trigger") or "-",
+            json.dumps(w.get("when") or {}, ensure_ascii=False, separators=(",", ":")),
+            (" note=" + str(w.get("note"))[:70]) if w.get("note") else ""))
+    lines.append("未列出的 select_chain offer 会按 mode=auto_pass 自动 no（不调 LLM）；要保留响应必须列出窗口，或写 action=ask（⚠ ask 每个匹配窗口都会调 LLM，几秒~几十秒；97d9529b 对方回合 27 次 圣冠 ask→450s 卡顿。优先 respond/pass，且用 when 把 respond 窗口尽量写窄。）")
+    lines.append('若熟悉对手卡组：直接把「我的哪张卡响应对方哪张卡」写进窗口，加 "responds_to":["对方卡名"]（匹配 obs.chain 中出现的对方卡）→ auto respond 不思考。例: {"id":"ash-pot","action":"respond","cards":["灰流丽"],"responds_to":["强欲而贪欲之壶"],"when":{"turn_player":"opponent"}}。不熟才用 action=ask，并把它当窄决策。')
+    lines.append('更新：在本回答 JSON 顶层附完整 "response_policy": {"schema":"ygo-response-plan/1",'
+                 '"mode":"auto_pass","windows":[{"id":"ash-search","action":"respond","cards":["灰流丽"],'
+                 '"trigger":"opponent_search","when":{"turn_player":"opponent"},"note":"..."}]}。'
+                 'trigger 是时点类型声明（opponent_search/opponent_special_summon/opponent_monster_effect/'
+                 '追加 trigger: on_targeted（对方以我方卡为对象的效果→action dodge 规避，如零衣① 解放自身特召额外闪刀Link）/ on_attack（对方攻击宣言→action block 挡刀；when 可写 you_hand_names_any/you_gy_names_any 条件）。dodge/block 与 respond 一样自动选 cards 命中 offer 不调 LLM。'
+
+                 'opponent_spell_trap_effect/opponent_gy_effect/opponent_attack/opponent_draw/own_combo/any）；'
+                 'action=respond 自动选该卡 / ask 交你判断 / pass 自动不连锁。')
+    lines.append('response_policy 顶层只允许 schema/mode/windows/note/turn/handtrap_names（list[str]）；windows 必须是数组、每项 {id,action,cards,trigger,responds_to,when,note}。')
+    lines.append("我方回合结束前（选择 end 的回答）与对方回合始终要输出更新后的 response_policy：预承诺下一回合的手坑/响应时点，不要逐窗再想。")
+    if prompt == "select_chain":
+        lines.append("本次 select_chain 是未命中自动窗口（或命中 ask 窗口）的单步判断；若该时点应长期保留，请顺手更新 response_policy。")
+    return lines
+
+
+def _resolution_fallback_declared(obj):
+    if not isinstance(obj, dict):
+        return False
+    rf = obj.get("resolution_fallback")
+    if isinstance(rf, str):
+        return rf in RESOLUTION_FALLBACK_MODES
+    if isinstance(rf, dict):
+        return rf.get("mode") in RESOLUTION_FALLBACK_MODES
+    return False
+
+
+def validate_resolution_completeness(doc, errors):
+    """Static minimal completeness for every committed action step.
+
+    2026-12-31: an activation OR a summon-type action (summon / spsummon) must
+    not end before its settlement (trigger effects + opponent response chain +
+    chain cleared).  One shared action -> resolution rule: a flow passes when
+    the action has a follow step / subsequent sibling step covering a modeled
+    resolution prompt, OR flow.auto covers a resolution prompt, OR the action /
+    flow declares an explicit resolution_fallback.  The static layer is only a
+    conservative heuristic; with a real snapshot the OCGCORE dryrun verdict
+    (pending + no unknown -> resolution_incomplete) is authoritative.
+    """
+    if not isinstance(doc, dict):
+        return
+    auto = doc.get("auto") if isinstance(doc.get("auto"), dict) else {}
+    auto_cov = any(k in auto for k in AUTO_PROMPTS)
+    flow_fb = _resolution_fallback_declared(doc)
+
+    def _cover(step):
+        return (isinstance(step, dict) and step.get("op") in RESOLUTION_COVER_OPS)
+
+    def walk(steps, where):
+        if not isinstance(steps, list):
+            return
+        for i, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            w = "%s[%d]" % (where, i)
+            op = step.get("op")
+            if op in ACTION_RESOLUTION_OPS:
+                follow = step.get("follow") if isinstance(step.get("follow"), list) else []
+                cov = any(_cover(x) for x in follow)
+                if not cov:
+                    cov = any(_cover(x) for x in steps[i + 1:])
+                if not (cov or auto_cov or flow_fb or _resolution_fallback_declared(step)):
+                    card = step.get("card") or step.get("card_id") or "?"
+                    verb = "发动" if op == "activate" else "召唤/特殊召唤"
+                    errors.append(
+                        w + ".op: %s %s 后缺少结算覆盖（需要 follow 或后续 select_option/select_card/"
+                        "select_effect_yn/select_chain/select_position 步骤；也可写 flow.auto 覆盖，"
+                        "或在本步/flow 顶层显式声明 resolution_fallback: auto|steps|replan）" % (verb, card))
+            if isinstance(step.get("follow"), list):
+                walk(step.get("follow"), w + ".follow")
+            if op == "if":
+                walk(step.get("then"), w + ".then")
+                walk(step.get("else"), w + ".else")
+            elif op == "scope":
+                walk(step.get("steps"), w + ".steps")
+            elif op == "phase":
+                walk(step.get("steps"), w + ".steps")
+            elif op in ("while", "repeat"):
+                walk(step.get("steps"), w + ".steps")
+            elif op == "branch":
+                for ci, case in enumerate(step.get("cases") or []):
+                    if isinstance(case, dict):
+                        walk(case.get("steps"), "%s.cases[%d].steps" % (w, ci))
+                walk(step.get("default"), w + ".default")
+
+    walk(doc.get("steps"), "steps")
+
+
+def _chain_has_card(step):
+    """True when a `chain` step names a card (card/card_id/name_contains/text_contains)."""
+    if not isinstance(step, dict):
+        return False
+    for k in ("card", "card_id", "name_contains", "text_contains"):
+        v = step.get(k)
+        if k == "card":
+            if isinstance(v, str) and v and v != "any":
+                return True
+            continue
+        if v not in (None, "", []):
+            return True
+    return False
+
+
+def plan_shape(doc, opponent_response=False):
+    """Static shape of a flow: primitive steps + committed action ops.
+
+    2026-12-31 single_step_flow rule.  A submitted flow must commit at least
+    one game action; a flow that only answers prompts (select_card/effect_yes/
+    option/position/announce/assert/opponent...) is a trivial "answer the
+    current prompt" submission.  A single action step (e.g. one summon) is a
+    real plan: it is still judged by the real-engine action->resolution check,
+    so a summon whose trigger effects are left pending fails with
+    resolution_incomplete instead of being accepted.
+
+    2027-01-01 opponent-turn response exception: a flow authored as the
+    answer to an opponent-turn chain window may commit a top-level
+    `chain <card>` (the handtrap/quick effect it plays) or consist of
+    `chain_pass` only (the explicit "I do not chain" assertion).  That
+    exception is used ONLY when the caller passes opponent_response=True
+    (flow_authoring_kind=opponent_response at the opponent's select_chain
+    window); the default keeps every own-turn bare chain trivial.
+    """
+    prims = []
+    phase_chains = []
+    response_chains = []
+
+    def walk(steps, where, in_phase=False):
+        if not isinstance(steps, list):
+            return
+        for i, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            w = "%s[%d]" % (where, i)
+            op = step.get("op")
+            if op in PRIMITIVE_OPS:
+                prims.append({"path": w, "op": op, "in_phase": bool(in_phase)})
+            # 2027-01-01: a card chain (not chain_pass / a bare chain) inside a
+            # phase-anchor block is a committed structure.  A top-level bare
+            # chain (no phase anchor) stays trivial for own-turn flows, as does
+            # a phase block that only holds chain_pass / prompt-answer steps.
+            # Opponent-response authoring (opponent_response=True) may also
+            # commit a top-level chain: playing a handtrap IS the decision.
+            if op == "chain" and _chain_has_card(step):
+                if in_phase:
+                    phase_chains.append(w)
+                elif opponent_response:
+                    response_chains.append(w)
+            if isinstance(step.get("follow"), list):
+                walk(step.get("follow"), w + ".follow", in_phase)
+            if op == "if":
+                walk(step.get("then"), w + ".then", in_phase)
+                walk(step.get("else"), w + ".else", in_phase)
+            elif op == "scope":
+                walk(step.get("steps"), w + ".steps", in_phase)
+            elif op == "phase":
+                walk(step.get("steps"), w + ".steps", True)
+            elif op in ("while", "repeat"):
+                walk(step.get("steps"), w + ".steps", in_phase)
+            elif op == "branch":
+                for ci, case in enumerate(step.get("cases") or []):
+                    if isinstance(case, dict):
+                        walk(case.get("steps"), "%s.cases[%d].steps" % (w, ci), in_phase)
+                walk(step.get("default"), w + ".default", in_phase)
+
+    walk(doc.get("steps"), "steps", False)
+    has_action = any(p["op"] in COMMITTED_ACTION_OPS for p in prims)
+    _ops = [p["op"] for p in prims]
+    _chain_pass_only = bool(_ops) and all(o == "chain_pass" for o in _ops)
+    _opp_commit = bool(opponent_response and (response_chains or _chain_pass_only))
+    return {"n_primitives": len(prims), "has_action": has_action,
+            "phase_anchored_chains": phase_chains,
+            "response_chains": response_chains,
+            "chain_pass_only": _chain_pass_only,
+            "opponent_response_commit": _opp_commit,
+            "trivial": not (has_action or phase_chains or _opp_commit),
+            "first_path": prims[0]["path"] if prims else "steps",
+            "first_op": prims[0]["op"] if prims else None,
+            "primitives": prims}
+
+
+def validate_plan_meaning(doc, errors, allow_short=False, allow_chain_only=False):
+    """Reject trivial prompt-only flows (single_step_flow) with a located error.
+
+    allow_short=True is passed only when the manager is authoring a
+    continuation/replan at a resolution prompt (legal unknown cut / mid-action
+    replan).  Even then the caller must prove with the real-engine dryrun that
+    the flow advances the interrupted action to settlement; see
+    flow_compile.enforce_short_plan_engine.
+
+    allow_chain_only=True is passed only for opponent-turn response authoring
+    (flow_authoring_kind=opponent_response at the opponent select_chain
+    window): a top-level `chain <card>` commits the handtrap play, and a
+    `chain_pass`-only flow is the explicit not-chaining assertion.  Both are
+    real answers to THIS prompt, not prompt-answer steps masquerading as a
+    plan; the flag never relaxes own-turn / phase-anchor shapes.
+    """
+    shape = plan_shape(doc, opponent_response=bool(allow_chain_only))
+    if not shape["trivial"] or allow_short:
+        return shape
+    n = shape["n_primitives"]
+    if n <= 1:
+        why = "只有 %d 个原语步骤 (op=%s)" % (n, shape["first_op"])
+    else:
+        why = "%d 个原语步骤全是结算提示回答，没有任何已承诺动作 op" % n
+    errors.append(
+        shape["first_path"] + ".op: 单步/纯提示 flow 不合法 (single_step_flow)：" + why +
+        "；提交的 flow 必须至少推进一个完整动作到结算完成（activate/summon/spsummon 等动作 op，"
+        "配 follow/后续结算步骤）。只回答当前 prompt 的单步 flow 会被拒绝。"
+        "phase 块内只有 chain 卡名 { effect {...} } 或动作 op 才算已承诺结构；"
+        "phase 块内只有 chain_pass/纯提示步骤、或没有 phase 锚的裸 chain 仍是 trivial。"
+        "未知截断续写/中断后重规划在当前结算提示提交短 flow 的唯一合法路径：真实引擎 dryrun "
+        "证明它把中断的动作推进到结算完成（回到 select_idle/select_battle/duel_end，或再次合法未知截断）。")
+    return shape
+
+
+def validate_flow(doc, deck=None, card_db=None, deck_ids=None, strict_completeness=False,
+                  allow_short=False, allow_chain_only=False):
+    """Raise FlowError on any statically checkable problem."""
+    errors = []
+    if not isinstance(doc, dict):
+        raise FlowError(["flow must be a JSON object"])
+    if doc.get("schema") != SCHEMA:
+        errors.append("schema must be %r" % SCHEMA)
+    fid = doc.get("id")
+    if not isinstance(fid, str) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,59}$", fid or ""):
+        errors.append("id must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,59}$")
+    if not isinstance(doc.get("deck"), str) or not doc.get("deck"):
+        # 3.0 bare text has no declaration shell; the compile/install caller
+        # supplies the session deck.  A JSON/legacy doc that declares a deck
+        # still goes through the mismatch check below.
+        if isinstance(deck, str) and deck:
+            doc["deck"] = deck
+        else:
+            errors.append("deck must be a non-empty string")
+    elif deck is not None and doc.get("deck") != deck:
+        errors.append("deck mismatch: flow is for %r, session deck is %r" % (doc.get("deck"), deck))
+    _validate_when(doc.get("when"), "when", errors)
+    _validate_when(doc.get("require"), "require", errors)
+    _validate_auto(doc.get("auto"), errors)
+    if doc.get("response") is not None:
+        errors.extend(response_plan_errors(doc.get("response"), "response"))
+    if doc.get("phase_policy") is not None:
+        errors.extend(phase_plan_errors(doc.get("phase_policy"), "phase_policy"))
+    if "resolution_fallback" in doc:
+        _rfd = doc.get("resolution_fallback")
+        if isinstance(_rfd, str):
+            if _rfd not in RESOLUTION_FALLBACK_MODES:
+                errors.append("resolution_fallback must be one of " +
+                              "/".join(sorted(RESOLUTION_FALLBACK_MODES)))
+        elif isinstance(_rfd, dict):
+            if _rfd.get("mode") not in RESOLUTION_FALLBACK_MODES:
+                errors.append("resolution_fallback.mode must be one of " +
+                              "/".join(sorted(RESOLUTION_FALLBACK_MODES)))
+        else:
+            errors.append("resolution_fallback must be a mode string or object")
+    ctx = {"card_db": card_db, "deck_ids": deck_ids, "n": 0}
+    if "steps" not in doc:
+        errors.append("steps is required")
+    else:
+        _walk_steps(doc.get("steps"), "steps", ctx, errors, 0)
+        if ctx.get("n", 0) == 0:
+            errors.append("flow needs at least one primitive step")
+    if errors:
+        raise FlowError(errors)
+    if strict_completeness:
+        comp_errors = []
+        validate_resolution_completeness(doc, comp_errors)
+        validate_plan_meaning(doc, comp_errors, allow_short=allow_short,
+                              allow_chain_only=allow_chain_only)
+        if comp_errors:
+            raise FlowError(comp_errors)
+    return doc
+
+
+# ----------------------------------------------------------------------
+# Runtime: conditions, interpreter, executor
+# ----------------------------------------------------------------------
+def op_occurrences(doc, names):
+    """Return the ops (in document order) from a flow document that are in names."""
+    names = set(names or [])
+    out = []
+    def walk(steps):
+        for st in steps or []:
+            if not isinstance(st, dict):
+                continue
+            if st.get("op") in names:
+                out.append(st.get("op"))
+            for key in ("then", "else", "steps"):
+                if isinstance(st.get(key), list):
+                    walk(st.get(key))
+    walk(doc.get("steps") if isinstance(doc, dict) else None)
+    return out
+
+
+def check_when(when, obs):
+    if not when:
+        return True
+    ctx = policy_engine._ctx("select_chain", {}, [], obs or {})
+    for k, spec in when.items():
+        try:
+            st = policy_engine._cond(k, spec, ctx)
+        except Exception:
+            st = None
+        if st is not True:
+            return False
+    return True
+
+
+def when_possible(when, obs):
+    """True unless some `when` condition is definitely false (unknown counts as
+    possible).  Used to decide whether a compile-time dryrun should run from the
+    current snapshot: unknown info is optimistically assumed true by dryrun."""
+    if not when:
+        return True
+    ctx = policy_engine._ctx("select_chain", {}, [], obs or {})
+    for k, spec in when.items():
+        try:
+            st = policy_engine._cond(k, spec, ctx)
+        except Exception:
+            st = None
+        if st is False:
+            return False
+    return True
+
+
+def _assert_number(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        return v if math.isfinite(v) else None
+    except Exception:
+        return None
+
+
+def _assert_side(obs, side):
+    if not isinstance(obs, dict):
+        return None
+    d = obs.get(side)
+    return d if isinstance(d, dict) else None
+
+
+def assert_stat_value(obs, stat, baseline=None):
+    """Value of a numeric assert stat from the observation (None = unknown).
+
+    `*_delta` stats subtract the flow-start baseline (captured when the flow
+    was installed / at the snapshot decision point in dryrun).
+    """
+    if not isinstance(stat, str) or stat not in ASSERT_STATS:
+        return None
+    delta = stat.endswith("_delta")
+    base = stat[:-6] if delta else stat
+    side_name, _, what = base.partition("_")
+    side = _assert_side(obs, side_name)
+    if side is None:
+        return None
+    cur = None
+    if what == "lp":
+        cur = _assert_number(side.get("lp"))
+    elif what == "hand_count":
+        cur = _assert_number(side.get("hand_count"))
+        if cur is None and isinstance(side.get("hand"), list):
+            cur = len(side.get("hand") or [])
+    elif what == "monster_count":
+        if isinstance(side.get("monster_zones"), list):
+            cur = len(side.get("monster_zones"))
+    elif what == "spell_count":
+        if isinstance(side.get("spell_zones"), list):
+            cur = len(side.get("spell_zones"))
+    elif what == "field_count":
+        mz = side.get("monster_zones")
+        sz = side.get("spell_zones")
+        if isinstance(mz, list) and isinstance(sz, list):
+            cur = len(mz) + len(sz)
+    elif what == "graveyard_count":
+        if isinstance(side.get("graveyard"), list):
+            cur = len(side.get("graveyard"))
+    elif what == "banished_count":
+        if isinstance(side.get("banished"), list):
+            cur = len(side.get("banished"))
+    elif what == "deck_count":
+        cur = _assert_number(side.get("deck_count"))
+        if cur is None and isinstance(side.get("deck"), list):
+            cur = len(side.get("deck"))
+    else:
+        return None
+    if not delta:
+        return cur
+    b = _assert_number(baseline.get(base)) if isinstance(baseline, dict) else None
+    if cur is None or b is None:
+        return None
+    return cur - b
+
+
+def capture_assert_baseline(obs):
+    """Numeric state at flow start, used by *_delta and at:"flow_start"."""
+    return dict((s, assert_stat_value(obs, s, None)) for s in ASSERT_BASE_STATS)
+
+
+def _assert_cmp(cmp, a, b):
+    if cmp == "eq":
+        return a == b
+    if cmp == "ne":
+        return a != b
+    if cmp == "lt":
+        return a < b
+    if cmp == "lte":
+        return a <= b
+    if cmp == "gt":
+        return a > b
+    if cmp == "gte":
+        return a >= b
+    return False
+
+
+def _assert_range_cmp(cmp, lo, hi, b):
+    at_lo = _assert_cmp(cmp, lo, b)
+    at_hi = _assert_cmp(cmp, hi, b)
+    if at_lo and at_hi:
+        return "pass"
+    if not at_lo and not at_hi:
+        return "fail"
+    return "unknown"
+
+
+def _assert_card_identity_known(c):
+    return (isinstance(c, dict) and c.get("known") is not False
+            and isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)
+            and c.get("id") > 0 and bool(c.get("name")))
+
+
+def _assert_card_matches_selector(c, pred):
+    has_id = pred.get("card_id") is not None
+    has_card = isinstance(pred.get("card"), str) and pred.get("card") not in ("", "any")
+    nc = pred.get("name_contains")
+    has_contains = isinstance(nc, list) and len(nc) > 0
+    if not has_id and not has_card and not has_contains:
+        return True
+    if not _assert_card_identity_known(c):
+        return None
+    name = str(c.get("name") or "")
+    if has_id:
+        return c.get("id") == pred.get("card_id")
+    if has_card:
+        want = str(pred.get("card"))
+        if name == want:
+            return True
+        return want.lower() in name.lower()
+    return any(isinstance(s, str) and s in name for s in nc)
+
+
+def _assert_card_matches_position(c, pred):
+    if not pred.get("position"):
+        return True
+    if not isinstance(c, dict) or not isinstance(c.get("position"), str) or not c.get("position"):
+        return None
+    return c.get("position") == pred.get("position")
+
+
+def _assert_zone_cards(obs, side, zone):
+    d = _assert_side(obs, side)
+    if d is None:
+        return None
+    if zone == "field":
+        mz = d.get("monster_zones")
+        sz = d.get("spell_zones")
+        if not isinstance(mz, list) or not isinstance(sz, list):
+            return None
+        return list(mz) + list(sz)
+    arr = d.get(zone)
+    return arr if isinstance(arr, list) else None
+
+
+def _assert_selector_text(pred):
+    if pred.get("card_id") is not None:
+        return "卡号 %s" % pred.get("card_id")
+    if isinstance(pred.get("card"), str) and pred.get("card") not in ("", "any"):
+        return "卡名「%s」" % pred.get("card")
+    nc = pred.get("name_contains")
+    if isinstance(nc, list) and nc:
+        return "卡名含「%s」" % "/".join(str(x) for x in nc)
+    return "任意卡"
+
+
+def _assert_eval_card(pred, obs, index):
+    side = str(pred.get("side") or "")
+    zone = str(pred.get("zone") or "")
+    parts = [_SIDE_ZH.get(side, side), _ZONE_ZH.get(zone, zone)]
+    if pred.get("position"):
+        parts.append(_POS_ZH.get(pred.get("position"), str(pred.get("position"))))
+    parts.append(_assert_selector_text(pred))
+    if isinstance(pred.get("count"), dict):
+        cnt = pred.get("count") or {}
+        cmp = str(cnt.get("cmp") or "eq")
+        want = cnt.get("value")
+        expected = "数量 %s %s" % (cmp, want)
+        tail = "数量"
+    elif pred.get("exists") is False:
+        cmp, want = "eq", 0
+        expected = "不存在（数量 == 0）"
+        tail = "不存在"
+    else:
+        cmp, want = "gte", 1
+        expected = "存在（数量 >= 1）"
+        tail = "存在"
+    desc = " ".join(p for p in parts if p) + " " + tail
+    cards = _assert_zone_cards(obs, side, zone)
+    if cards is None:
+        return {"index": index, "kind": "card", "description": desc,
+                "outcome": "unknown", "expected": expected,
+                "actual": "未知（观测缺少该区域）"}
+    known = 0
+    unknown = 0
+    for c in cards:
+        cc = c if isinstance(c, dict) else {}
+        m1 = _assert_card_matches_selector(cc, pred)
+        if m1 is False:
+            continue
+        m2 = _assert_card_matches_position(cc, pred)
+        if m2 is False:
+            continue
+        if m1 is True and m2 is True:
+            known += 1
+        else:
+            unknown += 1
+    try:
+        outcome = _assert_range_cmp(cmp, known, known + unknown, want)
+    except Exception:
+        outcome = "unknown"
+    actual = ("%d..%d（含 %d 张未知卡）" % (known, known + unknown, unknown)
+              if unknown > 0 else str(known))
+    return {"index": index, "kind": "card", "description": desc,
+            "outcome": outcome, "expected": expected, "actual": actual}
+
+
+def _assert_eval_numeric(pred, obs, baseline, index):
+    stat = str(pred.get("stat") or "")
+    cmp = str(pred.get("cmp") or "")
+    lhs = assert_stat_value(obs, stat, baseline)
+    rhs = None
+    v = pred.get("value")
+    if isinstance(v, int) and not isinstance(v, bool):
+        rhs = v
+        rhs_text = str(v)
+    elif isinstance(v, dict):
+        vstat = str(v.get("stat") or "")
+        at_start = str(v.get("at") or "") == "flow_start"
+        if at_start:
+            rhs = _assert_number(baseline.get(vstat)) if isinstance(baseline, dict) else None
+        else:
+            rhs = assert_stat_value(obs, vstat, baseline)
+        rhs_text = vstat + ("@flow_start" if at_start else "") + ("=? " if rhs is None else "=%s" % rhs)
+    else:
+        rhs_text = "?"
+    desc = "%s %s %s" % (stat, cmp, (str(v) if isinstance(v, int) and not isinstance(v, bool) else rhs_text))
+    expected = "%s %s" % (cmp, rhs_text)
+    if lhs is None or rhs is None:
+        return {"index": index, "kind": "numeric", "description": desc,
+                "outcome": "unknown", "expected": expected,
+                "actual": ("未知（%s 不可得）" % stat) if lhs is None else str(lhs)}
+    return {"index": index, "kind": "numeric", "description": desc,
+            "outcome": "pass" if _assert_cmp(cmp, lhs, rhs) else "fail",
+            "expected": expected, "actual": str(lhs)}
+
+
+def _assert_combine(kind, outcomes):
+    if kind == "all":
+        if "fail" in outcomes:
+            return "fail"
+        if "unknown" in outcomes:
+            return "unknown"
+        return "pass"
+    if "pass" in outcomes:
+        return "pass"
+    if "unknown" in outcomes:
+        return "unknown"
+    return "fail"
+
+
+def _assert_eval_pred(pred, obs, baseline, index, leaves, depth=0):
+    if not isinstance(pred, dict) or depth > ASSERT_MAX_DEPTH:
+        leaves.append({"index": index, "kind": "numeric", "description": "(invalid predicate)",
+                       "outcome": "fail", "expected": "合法的断言谓词", "actual": "invalid"})
+        return "fail"
+    if isinstance(pred.get("all"), list) or isinstance(pred.get("any"), list):
+        kind = "all" if isinstance(pred.get("all"), list) else "any"
+        arr = pred.get(kind) or []
+        outs = [_assert_eval_pred(x, obs, baseline, "%s.%s[%d]" % (index, kind, i), leaves, depth + 1)
+                for i, x in enumerate(arr)]
+        return _assert_combine(kind, outs)
+    if isinstance(pred.get("not"), dict):
+        o = _assert_eval_pred(pred.get("not"), obs, baseline, index + ".not", leaves, depth + 1)
+        return "fail" if o == "pass" else ("pass" if o == "fail" else "unknown")
+    if isinstance(pred.get("stat"), str):
+        check = _assert_eval_numeric(pred, obs, baseline, index)
+    else:
+        check = _assert_eval_card(pred, obs, index)
+    leaves.append(check)
+    return check.get("outcome")
+
+
+def evaluate_assert(step, obs, baseline=None):
+    """Three-valued evaluation of an assert step (pass / fail / unknown).
+
+    unknown means the observation lacks the needed information; the caller
+    decides (runtime = safe side fail, optimistic dryrun = assume true and
+    record an optimistic premise).  Returns {status,label,checks,failed,unknown,
+    message}; checks are leaf predicates with expected/actual strings.
+    """
+    label = (step.get("label") if isinstance(step.get("label"), str) and step.get("label")
+             else (step.get("id") if isinstance(step.get("id"), str) and step.get("id") else "assert"))
+    exp = step.get("expect") if isinstance(step.get("expect"), list) else []
+    leaves = []
+    outcomes = [_assert_eval_pred(p, obs, baseline, str(i), leaves) for i, p in enumerate(exp)]
+    status = _assert_combine("all", outcomes) if exp else "unknown"
+    failed = [c for c in leaves if c.get("outcome") == "fail"]
+    unknown = [c for c in leaves if c.get("outcome") == "unknown"]
+
+    def _line(c):
+        return "%s（期望 %s，实际 %s）" % (c.get("description"), c.get("expected") or "?",
+                                           c.get("actual") or "?")
+    if not exp:
+        message = "断言「%s」没有 expect 条件，无法验证" % label
+    elif status == "pass":
+        message = "断言通过：%s（共 %d 项检查）" % (label, len(leaves))
+    elif status == "fail":
+        show = "；".join(_line(c) for c in failed[:3])
+        message = "断言失败：%s；%s%s" % (label, show, ("；另有 %d 项不成立" % (len(failed) - 3))
+                                      if len(failed) > 3 else "")
+    else:
+        show = "；".join(_line(c) for c in (unknown or leaves)[:3])
+        message = "断言无法验证：%s；%s；所需信息在观测中未知（安全侧按不成立处理）" % (label, show)
+    return {"status": status, "label": label, "checks": leaves, "failed": failed,
+            "unknown": unknown, "message": message}
+
+
+def step_card_identity(step):
+    """Card identity fields of a flow step, shared by open_actions / receipts /
+    skeleton evidence.  Only fields actually present are returned."""
+    if not isinstance(step, dict):
+        return {}
+    out = {}
+    nm = step.get("card")
+    if nm in (None, ""):
+        nm = step.get("name")
+    if nm not in (None, ""):
+        out["card"] = copy.deepcopy(nm) if isinstance(nm, (list, dict)) else nm
+    for k in ("card_id", "name_contains", "text_contains", "names"):
+        v = step.get(k)
+        if v in (None, "", []):
+            continue
+        out[k] = copy.deepcopy(v) if isinstance(v, (list, dict)) else v
+    return out
+
+
+def new_state(doc, source="manual"):
+    return {"schema": SCHEMA, "flow_id": doc.get("id"), "deck": doc.get("deck"),
+            "description": doc.get("description") or "",
+            "when": copy.deepcopy(doc.get("when") or {}),
+            "require": copy.deepcopy(doc.get("require") or {}),
+            "auto": copy.deepcopy(doc.get("auto") or {}),
+            "response": copy.deepcopy(doc.get("response")),
+            "phase_policy": copy.deepcopy(doc.get("phase_policy")),
+            "stack": [{"k": "seq", "steps": copy.deepcopy(doc.get("steps") or []), "i": 0}],
+            "source": source, "steps_executed": 0, "auto_executed": 0,
+            "interrupts": 0, "replans": 0, "last_interrupt": None}
+
+
+def remaining_doc(state):
+    """Canonical doc for the steps still left in an installed flow (or None).
+
+    2026-12-31 default decision chain: the runtime candidate trial runs the
+    real-engine dryrun from the CURRENT snapshot, so it must only see what the
+    flow would still execute.  seq/scope frames are rebuilt in execution order;
+    an unresolved loop frame cannot be represented faithfully (its condition was
+    evaluated against an earlier board) -> None, and the caller keeps the
+    mechanical default.  Never mutates the live state.
+    """
+    if not isinstance(state, dict):
+        return None
+    stack = state.get("stack")
+    if not isinstance(stack, list) or not stack:
+        return None
+    tail = []
+    for f in reversed(stack):
+        if not isinstance(f, dict):
+            return None
+        k = f.get("k")
+        steps = f.get("steps") if isinstance(f.get("steps"), list) else []
+        try:
+            i = int(f.get("i") or 0)
+        except Exception:
+            i = 0
+        rem = copy.deepcopy(steps[i:]) if 0 <= i < len(steps) else []
+        if k == "loop":
+            return None
+        if k == "scope":
+            if rem:
+                tail = tail + [{"op": "scope", "steps": rem,
+                                "on_mismatch": f.get("on_mismatch") or "skip"}]
+        elif k == "phase":
+            # An entered phase frame's remaining steps execute as a plain
+            # sequence from the current prompt (the anchor already matched).
+            tail = tail + rem
+        elif k == "seq":
+            tail = tail + rem
+        else:
+            return None
+    doc = {"schema": SCHEMA, "id": state.get("flow_id") or "runtime-remaining",
+           "deck": state.get("deck") or "", "steps": tail,
+           "auto": copy.deepcopy(state.get("auto") or {})}
+    if state.get("response") is not None:
+        doc["response"] = copy.deepcopy(state.get("response"))
+    if state.get("phase_policy") is not None:
+        doc["phase_policy"] = copy.deepcopy(state.get("phase_policy"))
+    if state.get("require"):
+        doc["require"] = copy.deepcopy(state.get("require"))
+    return doc
+
+
+def _step_children(step, op):
+    if op in ("while", "repeat"):
+        return step.get("steps") or []
+    if op == "if":
+        return (step.get("then") or []) + (step.get("else") or [])
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-31: opponent-execution scope (runtime matching)
+# A `scope` block may start with an `opponent` statement.  The controller never
+# executes the opponent's action: it observes the opponent's actual action and
+# matches it here, then executes only our steps in the same scope.  Dry-run
+# instead drives the opponent through the real engine and advances past the
+# opponent step itself (see the ygo-flow-dryrun repository).
+# ---------------------------------------------------------------------------
+def _chain_card_fields(entry):
+    """(card_id, name, text) from a chain entry (dict/string, live or dryrun)."""
+    if isinstance(entry, dict):
+        card = entry.get("card") if isinstance(entry.get("card"), dict) else {}
+        cid = entry.get("card_id") or entry.get("id") or card.get("id") or entry.get("code")
+        name = entry.get("name") or card.get("name") or entry.get("desc") or ""
+        text = entry.get("text") or entry.get("desc") or ""
+        try:
+            cid = int(cid) if cid is not None else None
+        except (TypeError, ValueError):
+            cid = None
+        if isinstance(name, str) and name.isdigit():
+            # dryrun chain entries are {code, desc}; prefer a db name if possible
+            name = ""
+        return cid, str(name or ""), str(text or "")
+    s = str(entry or "")
+    return None, s, ""
+
+
+def _zone_cards(side, key):
+    if not isinstance(side, dict):
+        return []
+    cards = side.get(key)
+    return [c for c in cards if isinstance(c, dict)] if isinstance(cards, list) else []
+
+
+def _card_key(c):
+    return (c.get("id"), c.get("name"), c.get("seq"))
+
+
+def opponent_action_events(prev=None, obs=None, prompt=None, explicit=None):
+    """Normalized opponent actions visible since the previous observation.
+
+    Sources (best first): explicit controller events (explicit / obs["opponent_actions"]),
+    chain links owned by the opponent, then a conservative observation diff
+    (opponent monster/spell zone gains, our LP loss, turn handover).  Each event
+    has a stable id so a flow scope consumes it once.  The matcher is
+    deliberately permissive when card details are hidden; card selectors still
+    require a known name/id.
+    """
+    obs = obs if isinstance(obs, dict) else {}
+    out = []
+    raw = explicit if explicit is not None else obs.get("opponent_actions")
+    if isinstance(raw, list):
+        for i, ev in enumerate(raw):
+            if not isinstance(ev, dict):
+                continue
+            d = dict(ev)
+            d.setdefault("kind", "any")
+            d.setdefault("id", "explicit:%s:%s" % (i, d.get("kind")))
+            out.append(d)
+        return out
+    # 1) chain links owned by the opponent (public information)
+    chain = obs.get("chain") if isinstance(obs.get("chain"), list) else []
+    owners = obs.get("chain_owners") if isinstance(obs.get("chain_owners"), list) else []
+    for i, entry in enumerate(chain):
+        owner = owners[i] if i < len(owners) else None
+        if isinstance(owner, str) and owner.lower() not in ("opponent", "opp", "1"):
+            continue
+        if owner is None and len(owners) == len(chain) and len(owners):
+            continue
+        cid, name, text = _chain_card_fields(entry)
+        out.append({"id": "chain:%d:%s:%s:%s" % (i, cid, name, text[:40]),
+                    "kind": "activate", "source": "chain", "card_id": cid,
+                    "name": name, "text": text, "chain_index": i})
+    # 2) observation diff (only with a previous observation)
+    if isinstance(prev, dict) and prev:
+        for side_key, kind in (("monster_zones", "summon"), ("spell_zones", "spell_trap")):
+            before = {_card_key(c): c for c in _zone_cards(prev.get("opponent"), side_key)}
+            now = _zone_cards(obs.get("opponent"), side_key)
+            new_cards = [c for c in now if _card_key(c) not in before]
+            if new_cards:
+                for j, c in enumerate(new_cards):
+                    pos = str(c.get("position") or "")
+                    k = kind
+                    if kind == "spell_trap":
+                        k = "set_spell" if "face_down" in pos else "activate"
+                    out.append({"id": "diff:%s:%s:%s:%s:%d" % (
+                                    obs.get("turn"), obs.get("phase"), kind,
+                                    _card_key(c), j),
+                                "kind": k, "source": "obs_diff", "card_id": c.get("id"),
+                                "name": str(c.get("name") or ""), "text": ""})
+            else:
+                old_n = len(_zone_cards(prev.get("opponent"), side_key))
+                if len(now) > old_n:
+                    out.append({"id": "diff:%s:%s:%s:count" % (obs.get("turn"), obs.get("phase"), kind),
+                                "kind": kind, "source": "obs_diff", "name": "", "text": ""})
+        try:
+            ylp0 = ((prev.get("you") or {}).get("lp"))
+            ylp1 = ((obs.get("you") or {}).get("lp"))
+            if isinstance(ylp0, (int, float)) and isinstance(ylp1, (int, float)) and ylp1 < ylp0:
+                out.append({"id": "diff:%s:%s:attack:%s" % (obs.get("turn"), obs.get("phase"), ylp0 - ylp1),
+                            "kind": "attack", "source": "obs_diff", "name": "", "text": ""})
+        except Exception:
+            pass
+        tp0 = prev.get("turn_player")
+        tp1 = obs.get("turn_player")
+        try:
+            t0, t1 = prev.get("turn"), obs.get("turn")
+            if tp1 == "you" and (tp0 == "opponent" or (isinstance(t0, int) and isinstance(t1, int) and t1 > t0)):
+                out.append({"id": "diff:%s:end_turn" % (t1,), "kind": "end_turn",
+                            "source": "obs_diff", "name": "", "text": ""})
+        except Exception:
+            pass
+        # 2027-01-01 phase-anchor primitive: the opponent entering a new phase
+        # (e.g. their Main1 -> Battle) is an observable time point.  Emitted
+        # once per phase change and consumed once by `opp phase <name>` via the
+        # same _opp_seen mechanism as `opp chain` scopes.
+        try:
+            if tp1 == "opponent" and prev.get("phase") != obs.get("phase"):
+                _anchor = phase_anchor_of_obs(obs.get("phase"))
+                if _anchor:
+                    out.append({"id": "diff:%s:%s:phase_enter:%s" % (
+                                    obs.get("turn"), obs.get("phase"), _anchor),
+                                "kind": "phase_enter", "phase": obs.get("phase"),
+                                "anchor": _anchor, "turn_player": "opponent",
+                                "source": "obs_diff", "name": "", "text": ""})
+        except Exception:
+            pass
+    return out
+
+
+def _opponent_event_kind_ok(want, ev_kind):
+    ev_kind = str(ev_kind or "any")
+    if want == "any":
+        return True
+    if want in ("activate", "chain"):
+        return ev_kind in ("activate", "spell_trap")
+    if want in ("summon", "spsummon", "set_monster"):
+        return ev_kind in ("summon", "spsummon", "set_monster")
+    if want in ("set_spell", "activate_spell"):
+        return ev_kind in ("set_spell", "activate", "spell_trap")
+    return want == ev_kind
+
+
+def opponent_event_matches(match, ev, obs=None):
+    if not isinstance(match, dict) or not isinstance(ev, dict):
+        return False
+    if not _opponent_event_kind_ok(str(match.get("kind") or "any"), ev.get("kind")):
+        return False
+    if str(match.get("kind") or "") == "phase_enter":
+        _wp = match.get("phase")
+        if _wp and phase_anchor_of_obs(ev.get("phase")) != _wp and ev.get("anchor") != _wp:
+            return False
+    name = str(ev.get("name") or (ev.get("card") or {}).get("name") or "")
+    cid = ev.get("card_id") or ev.get("id") or ((ev.get("card") or {}).get("id"))
+    text = str(ev.get("text") or ev.get("desc") or "")
+    if match.get("card_id") is not None:
+        try:
+            if int(cid) != int(match.get("card_id")):
+                return False
+        except (TypeError, ValueError):
+            return False
+    if isinstance(match.get("card"), str) and match.get("card") != "any":
+        want = match.get("card")
+        if not name:
+            return False
+        if name != want and want.lower() not in name.lower():
+            return False
+    if isinstance(match.get("name_contains"), list):
+        if not any(isinstance(s, str) and s in name for s in match.get("name_contains")):
+            return False
+    if match.get("text_contains"):
+        if str(match.get("text_contains")) not in text:
+            return False
+    if match.get("when") and not check_when(match.get("when"), obs or {}):
+        return False
+    return True
+
+
+def match_opponent_step(step, obs, opp_actions=None, state=None):
+    """Return the matching observed opponent event for an `opponent` step."""
+    if not isinstance(step, dict) or step.get("op") != "opponent":
+        return None
+    events = opponent_action_events(obs=obs, explicit=opp_actions)
+    seen = set((state or {}).get("_opp_seen") or [])
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("id") and str(ev.get("id")) in seen:
+            continue
+        if opponent_event_matches(step.get("match") or {}, ev, obs):
+            return ev
+    return None
+
+
+def _scope_on_mismatch(state):
+    for f in reversed((state or {}).get("stack") or []):
+        if f.get("k") == "scope":
+            return f.get("on_mismatch") or "skip"
+    return "skip"
+
+
+def _skip_scope(state):
+    st = (state or {}).get("stack") or []
+    while st:
+        f = st.pop()
+        if f.get("k") == "scope":
+            return True
+    return False
+
+
+def _mark_opp_seen(state, ev):
+    seen = list((state or {}).get("_opp_seen") or [])
+    eid = str((ev or {}).get("id") or "")
+    if eid:
+        seen.append(eid)
+        state["_opp_seen"] = seen[-40:]
+
+
+def current_phase_anchor(state):
+    """Innermost phase-anchor frame when the NEXT step is a direct member of it.
+
+    2027-01-01: a phase frame is only "active" while it is the top frame; once
+    a step's follow/seq frame is pushed, nested chain steps are not the
+    phase-anchored commitment themselves (they ride on the action they follow).
+    """
+    st = (state or {}).get("stack") or []
+    if st and st[-1].get("k") == "phase":
+        return st[-1]
+    return None
+
+
+def phase_anchor_active_for(state, obs):
+    """Top phase frame when its owner/phase still matches this observation."""
+    f = current_phase_anchor(state)
+    if not f:
+        return None
+    obs = obs if isinstance(obs, dict) else {}
+    owner = f.get("owner") or "you"
+    want_tp = "opponent" if owner == "opponent" else "you"
+    if str(obs.get("turn_player") or "") != want_tp:
+        return None
+    if phase_anchor_of_obs(obs.get("phase")) != f.get("phase"):
+        return None
+    return f
+
+
+def _phase_anchor_match(step, obs, prompt, opp_actions, state):
+    """(matched?, detail) for a phase-anchor step at the current decision.
+
+    * own phase: obs.turn_player == you, obs.phase maps to the anchor name, and
+      the current prompt is that phase's decision surface (strict order — an
+      intermediate prompt must be covered by a prior block/auto/policy, else
+      the caller replans).
+    * opp phase: an unseen opponent phase_enter event (obs diff from the
+      previous observation) for the anchor name; consumed once like opp chain.
+    """
+    name = step.get("phase")
+    owner = step.get("owner") or "you"
+    obs = obs if isinstance(obs, dict) else {}
+    if owner == "opponent":
+        if str(obs.get("turn_player") or "") != "opponent":
+            return False, ""
+        events = opponent_action_events(obs=obs, explicit=opp_actions)
+        seen = set((state or {}).get("_opp_seen") or [])
+        for ev in events:
+            if not isinstance(ev, dict) or ev.get("kind") != "phase_enter":
+                continue
+            eid = str(ev.get("id") or "")
+            if eid and eid in seen:
+                continue
+            if ev.get("anchor") != name and phase_anchor_of_obs(ev.get("phase")) != name:
+                continue
+            if eid:
+                _mark_opp_seen(state, ev)
+            state["last_opponent_match"] = {
+                k: ev.get(k) for k in ("id", "kind", "phase", "anchor", "source")
+                if ev.get(k) is not None}
+            return True, "opponent entered %s (obs.phase=%s)" % (name, ev.get("phase"))
+        return False, ""
+    if str(obs.get("turn_player") or "") != "you":
+        return False, ""
+    if phase_anchor_of_obs(obs.get("phase")) != name:
+        return False, ""
+    if prompt is not None and prompt not in (PHASE_SURFACES.get(name) or ()):
+        return False, ""
+    return True, "phase %s (obs.phase=%s, prompt=%s)" % (name, obs.get("phase"), prompt)
+
+
+def peek(state, obs, prompt=None, opp_actions=None):
+    """Resolve control nodes and return the next primitive step (or None).
+
+    2027-01-01: `prompt`/`opp_actions` let a phase anchor decide whether THIS
+    decision is its phase surface (or the opponent's phase_enter time point).
+    An unanchored phase step is returned as-is (the caller then auto/policy/^
+    interrupt -> replan).  The anchor is matched once when entering the block;
+    its steps then execute in order without re-checking the phase.
+    """
+    st = state.get("stack") or []
+    limit = 0
+    while st and limit < 5000:
+        limit += 1
+        f = st[-1]
+        if f.get("k") == "loop":
+            if f.get("i", 0) == 0 and not f.get("cond_checked"):
+                if f.get("when") and not check_when(f.get("when"), obs):
+                    st.pop()
+                    continue
+                f["cond_checked"] = True
+            if f.get("i", 0) >= len(f.get("steps") or []):
+                f["iter"] = f.get("iter", 0) + 1
+                if f.get("iter", 0) >= int(f.get("max") or 1):
+                    st.pop()
+                    continue
+                f["i"] = 0
+                f["cond_checked"] = False
+                continue
+        elif f.get("i", 0) >= len(f.get("steps") or []):
+            st.pop()
+            continue
+        step = f["steps"][f["i"]]
+        op = step.get("op")
+        if op == "phase":
+            _ok, _pd = _phase_anchor_match(step, obs, prompt, opp_actions, state)
+            if not _ok:
+                return step
+            f["i"] += 1
+            st.append({"k": "phase", "steps": step.get("steps") or [], "i": 0,
+                       "phase": step.get("phase"),
+                       "owner": step.get("owner") or "you",
+                       "on_mismatch": step.get("on_mismatch") or "skip"})
+            try:
+                state.setdefault("_phase_anchor_events", []).append({
+                    "phase": step.get("phase"),
+                    "owner": step.get("owner") or "you",
+                    "obs_phase": (obs or {}).get("phase"),
+                    "turn_player": (obs or {}).get("turn_player"),
+                    "prompt": prompt, "detail": _pd})
+            except Exception:
+                pass
+            continue
+        if op == "if":
+            f["i"] += 1
+            branch = step.get("then") if check_when(step.get("when"), obs) else step.get("else")
+            if branch:
+                st.append({"k": "seq", "steps": branch, "i": 0})
+            continue
+        if op == "while":
+            f["i"] += 1
+            st.append({"k": "loop", "steps": step.get("steps") or [], "i": 0,
+                       "iter": 0, "max": int(step.get("max_iters") or 1),
+                       "when": step.get("when") or {}, "cond_checked": False})
+            continue
+        if op == "repeat":
+            f["i"] += 1
+            st.append({"k": "loop", "steps": step.get("steps") or [], "i": 0,
+                       "iter": 0, "max": int(step.get("times") or 1), "when": None,
+                       "cond_checked": False})
+            continue
+        if op == "branch":
+            f["i"] += 1
+            chosen = None
+            for case in step.get("cases") or []:
+                if check_when(case.get("when"), obs):
+                    chosen = case.get("steps") or []
+                    break
+            if chosen is None:
+                chosen = step.get("default") or []
+            if chosen:
+                st.append({"k": "seq", "steps": chosen, "i": 0})
+            continue
+        if op == "scope":
+            f["i"] += 1
+            if step.get("when") and not check_when(step.get("when"), obs):
+                continue
+            st.append({"k": "scope", "steps": step.get("steps") or [], "i": 0,
+                       "on_mismatch": step.get("on_mismatch") or "skip"})
+            continue
+        if op == "normalize":
+            # 0.7.43: explicit join marker (归一化). No-op: execution falls through
+            # to the next step of the enclosing sequence (the mainline).
+            f["i"] += 1
+            continue
+        return step
+    return None
+
+
+def advance(state):
+    st = state.get("stack") or []
+    if st:
+        st[-1]["i"] = st[-1].get("i", 0) + 1
+
+
+def _offer_card(o):
+    c = o.get("card")
+    return c if isinstance(c, dict) else {}
+
+
+def _offer_id(o):
+    return str(o.get("id"))
+
+
+def _offer_name(o):
+    return policy_engine.offer_name(o)
+
+
+def _offer_card_id(o):
+    """Password of the card behind an offer (card.id first, then offer.card_id)."""
+    card = _offer_card(o)
+    cid = card.get("id") if card.get("id") is not None else o.get("card_id")
+    if isinstance(cid, bool):
+        return None
+    try:
+        return int(cid) if cid is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _name_entry_matches_offer(nm, o):
+    """`names` entry: string = exact card name, int = card_id (2027-01-01)."""
+    if isinstance(nm, str):
+        return _offer_name(o) == nm
+    if isinstance(nm, int) and not isinstance(nm, bool):
+        return _offer_card_id(o) == nm
+    return False
+
+
+def _card_selector_matches(o, step, obs=None):
+    cid = step.get("card_id")
+    card = _offer_card(o)
+    if cid is not None:
+        if not (card.get("id") == cid or o.get("card_id") == cid):
+            return False
+        return zone_filter_matches(o, step, obs)
+    name = step.get("card")
+    nm = _offer_name(o)
+    if isinstance(name, str) and name != "any":
+        # 3.0: `card` is an EXACT card name; use name_contains for substrings.
+        return bool(nm == name and zone_filter_matches(o, step, obs))
+    if step.get("name_contains"):
+        return bool(any(s in nm for s in step["name_contains"])
+                    and zone_filter_matches(o, step, obs))
+    return zone_filter_matches(o, step, obs)
+
+
+def _atk(o):
+    c = _offer_card(o)
+    try:
+        if c.get("atk") is not None:
+            return int(c.get("atk"))
+    except (TypeError, ValueError):
+        pass
+    m = re.search(r"atk\s*(-?\d+)", str(o.get("label") or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _match_kind_offer_ex(step, prompt, offers, obs=None):
+    """(matched offer, ambiguity warning or None)."""
+    op = step.get("op")
+    allowed = OP_PROMPTS.get(op) or ()
+    if prompt not in allowed:
+        return None, None
+    kind = {"summon": "summon", "spsummon": "spsummon", "set_monster": "mset",
+            "set_spell": "sset", "reposition": "repos", "battle": "battle",
+            "end": "end", "activate": "activate", "chain": "chain", "attack": "attack",
+            "mp2": "mp2", "end_battle": "end"}.get(op)
+    # 0.7.3.7: select_chain offers use kind "chain" (chain:i) for an activate.
+    if prompt == "select_chain" and op in ("activate", "chain"):
+        kind = "chain"
+    cands = [o for o in offers or [] if isinstance(o, dict) and o.get("kind") == kind]
+    if op in ("summon", "spsummon", "set_monster", "set_spell", "reposition", "activate",
+              "chain", "attack"):
+        cands = [o for o in cands if _card_selector_matches(o, step, obs)]
+    if op in ("activate", "chain"):
+        needle = step.get("text_contains") or step.get("desc_contains")
+        if needle:
+            cands = [o for o in cands if needle in str(o.get("label") or "")
+                     or needle in str(_offer_card(o).get("name") or "")]
+    if op == "attack":
+        if step.get("direct_only"):
+            cands = [o for o in cands if "可直接攻击" in str(o.get("label") or "")]
+        pref = step.get("prefer") or "max_atk"
+        if pref == "max_atk":
+            cands.sort(key=_atk, reverse=True)
+        elif pref == "min_atk":
+            cands.sort(key=_atk)
+    if not cands:
+        return None, None
+    idx = _step_offer_index(step)
+    if idx is not None:
+        if 0 <= idx < len(cands):
+            return cands[idx], None
+        return None, None
+    warn = _ambiguity_warning(step, prompt, cands, 1, obs, kind="card")
+    return cands[0], warn
+
+
+def _match_kind_offer(step, prompt, offers, obs=None):
+    return _match_kind_offer_ex(step, prompt, offers, obs)[0]
+
+
+
+
+def _filter_disable_targets(cands, params, offers):
+    """0.7.15: hint_name=Disable (黑寡妇抓锚 etc) must target an OPPONENT monster.
+
+    Without this the auto names priority picked our own 零露/燎里/泽克.  If no
+    opponent-controlled face-up monster is a legal candidate, return None so the
+    step does not auto-target our own card (flow interrupt -> LLM replan).
+    """
+    if str((params or {}).get("hint_name") or "") != "Disable":
+        return cands
+    opp = [o for o in cands if isinstance(o, dict)
+           and str((o.get("card") or {}).get("controller") or "") == "opponent"]
+    return opp or None
+
+def _execute_select_card(step, params, offers, obs=None):
+    cands = [o for o in offers or [] if isinstance(o, dict) and o.get("kind") == "card"]
+    if not cands:
+        return None
+    cands = _filter_disable_targets(cands, params, offers)
+    if not cands:
+        return None
+    hint = step.get("hint_name")
+    if hint and params.get("hint_name") != hint:
+        return None
+    if "zone" in step or "location" in step:
+        cands = [o for o in cands if zone_filter_matches(o, step, obs)]
+        if not cands:
+            return None
+    names = step.get("names") if isinstance(step.get("names"), list) else []
+    single_sel = any(k in step for k in ("card", "card_id", "name_contains"))
+    if single_sel:
+        _sel = {k: step.get(k) for k in ("card", "card_id", "name_contains") if k in step}
+        pool = [o for o in cands if _card_selector_matches(o, _sel, obs)]
+        if not pool:
+            return None
+    else:
+        pool = cands
+    mn = int(params.get("min", 0) or 0)
+    mx = int(params.get("max", mn) or 0)
+    # 2026-12-31 parameter-omission family: count omitted = the engine-exact
+    # count when the offer fixes it (min==max, normally 1); with a real
+    # min<max choice it keeps the old mechanical `min`.  Writing count=N is an
+    # explicit ASSERTION: N outside the engine's [min,max] fails the step
+    # (step_no_legal_mapping with a 1-based line) instead of being clamped.
+    cnt = step.get("count", None)
+    if cnt is None:
+        cnt = "min"
+    if cnt == "min":
+        n = mn
+    elif cnt == "max":
+        n = mx
+    else:
+        try:
+            n = int(cnt)
+        except (TypeError, ValueError):
+            return None
+        if n < mn or n > mx:
+            return None
+    n = max(mn, min(mx, n))
+    idx = _step_offer_index(step)
+    if idx is not None:
+        if n != 1:
+            return None
+        if names:
+            sel_pool = [o for o in cands
+                        if any(_name_entry_matches_offer(nm, o) for nm in names)]
+        else:
+            sel_pool = list(pool)
+        if 0 <= idx < len(sel_pool):
+            return {"ok": True, "choice": [_offer_id(sel_pool[idx])],
+                    "detail": "select_card index=%d" % idx}
+        return None
+    if n == 0:
+        return {"ok": True, "choice": [], "detail": "select_card n=0"} if params.get("cancelable") else None
+    if single_sel:
+        chosen = pool[:n]
+    else:
+        chosen = []
+        used = set()
+        for nm in names:
+            for o in pool:
+                if o.get("id") in used:
+                    continue
+                if _name_entry_matches_offer(nm, o):
+                    chosen.append(o)
+                    used.add(o.get("id"))
+                    break
+        for o in pool:
+            if o.get("id") not in used:
+                chosen.append(o)
+                used.add(o.get("id"))
+        chosen = chosen[:n]
+    if len(chosen) < n:
+        return None
+    res = {"ok": True, "choice": [_offer_id(o) for o in chosen],
+           "detail": "select_card names=%s" % ",".join(str(x) for x in names[:4])}
+    warn = None
+    if names:
+        sel = [o for o in pool
+               if any(_name_entry_matches_offer(nm, o) for nm in names)]
+        if len(sel) > n:
+            warn = _ambiguity_warning(step, "select_card", sel, n, obs, kind="card")
+    elif single_sel and len(pool) > n:
+        warn = _ambiguity_warning(step, "select_card", pool, n, obs, kind="card")
+    if warn:
+        res["warnings"] = [warn]
+    return res
+
+
+_PLACE_LABEL_RE = re.compile(r"玩家\s*(\d+).*?位置\s*(\d+).*?格\s*(\d+)")
+
+
+def place_offer_info(o):
+    """Parse a real place offer label into engine place semantics."""
+    m = _PLACE_LABEL_RE.search(str((o or {}).get("label") or ""))
+    if not m:
+        return {}
+    return {"player": int(m.group(1)), "location": int(m.group(2)),
+            "sequence": int(m.group(3))}
+
+
+def _place_selector_matches(sel, info, ordinal):
+    if not isinstance(sel, dict) or not isinstance(info, dict):
+        return False
+    if "place" in sel and sel.get("place") != ordinal:
+        return False
+    for key in ("zone", "location"):
+        if key in sel:
+            z = place_zone_int(sel.get(key))
+            if z is None or info.get("location") != z:
+                return False
+    for key in ("column", "sequence"):
+        if key in sel and info.get("sequence") != sel.get(key):
+            return False
+    if "player" in sel and info.get("player") != sel.get("player"):
+        return False
+    return True
+
+
+def resolve_place_choice(step, params, offers):
+    """Resolve an explicit `place` step to place-offer ids (or None).
+
+    Semantics mirror the real select_place offers: id `place:N`, engine
+    player/location/sequence in the label.  `place` picks a 0-based offer
+    ordinal; zone/location + column/sequence + player filter by engine
+    semantics; `places` lists one selector per selected place.  The number of
+    choices is params.count (default 1), the same count the engine asks for.
+    """
+    if not isinstance(step, dict):
+        return None
+    places = [o for o in offers or []
+              if isinstance(o, dict) and o.get("kind") == "place" and o.get("id")]
+    if not places:
+        return None
+    try:
+        count = max(1, int((params or {}).get("count") or 1))
+    except Exception:
+        count = 1
+    sels = step.get("places")
+    if isinstance(sels, list):
+        if len(sels) != count:
+            return None
+        chosen = []
+        used = set()
+        for sel in sels:
+            hit = None
+            for i, o in enumerate(places):
+                if i in used:
+                    continue
+                if _place_selector_matches(sel, place_offer_info(o), i):
+                    hit = (i, o)
+                    break
+            if hit is None:
+                return None
+            used.add(hit[0])
+            chosen.append(_offer_id(hit[1]))
+        return chosen
+    start = step.get("place") if "place" in step else None
+    chosen = []
+    for i, o in enumerate(places):
+        if start is not None and i < start:
+            continue
+        if not _place_selector_matches(step, place_offer_info(o), i):
+            continue
+        chosen.append(_offer_id(o))
+        if len(chosen) >= count:
+            break
+    if len(chosen) < count:
+        return None
+    return chosen
+
+
+def _execute_place(step, params, offers):
+    chosen = resolve_place_choice(step, params, offers)
+    if not chosen:
+        return None
+    sel = {k: step.get(k) for k in PLACE_SELECTOR_FIELDS if k in step}
+    if isinstance(step.get("places"), list):
+        sel = {"places": step.get("places")}
+    return {"ok": True, "choice": chosen,
+            "detail": "place " + json.dumps(sel, ensure_ascii=False, separators=(",", ":"))[:120]}
+
+
+def _unselect_toggle_offers(offers):
+    """Card-toggle offers of select_unselect_card (u:N select, us:N unselect)."""
+    out = []
+    for o in offers or []:
+        if not isinstance(o, dict) or not o.get("id"):
+            continue
+        kind = str(o.get("kind") or "")
+        oid = str(o.get("id") or "")
+        if kind in ("card", "unselect") or oid.startswith("u:") or oid.startswith("us:"):
+            out.append(o)
+    return out
+
+
+def _unselect_is_selected(o):
+    """True when a select_unselect_card offer is already in the selected list."""
+    return (str(o.get("kind") or "") == "unselect"
+            or str(o.get("id") or "").startswith("us:"))
+
+
+def _unselect_identity(o):
+    """Stable card identity across the toggle loop (offer ids are renumbered)."""
+    card = _offer_card(o)
+    cid = _offer_card_id(o)
+    loc = card.get("location")
+    if loc is None:
+        loc = o.get("location")
+    seq = card.get("seq")
+    if seq is None:
+        seq = o.get("seq")
+    name = card.get("name") or o.get("name") or ""
+    return "%s|%s|%s|%s|%s" % (
+        "" if cid is None else cid, str(card.get("controller") or ""),
+        "" if loc is None else loc, "" if seq is None else seq, str(name))
+
+
+def _unselect_finish_cancel(offers):
+    finish = None
+    cancel = None
+    for o in offers or []:
+        if not isinstance(o, dict):
+            continue
+        oid = str(o.get("id") or "")
+        kind = str(o.get("kind") or "")
+        if finish is None and (oid == "finish" or kind == "finish"):
+            finish = o
+        if cancel is None and (oid == "cancel" or kind == "cancel"):
+            cancel = o
+    return finish, cancel
+
+
+def _build_unselect_plan(step, params, offers, obs):
+    """Plan the one-shot select_card answer for prompt select_unselect_card.
+
+    The flow writes one select_card step (target cards + count).  The runtime
+    turns it into the engine toggle loop: deselect current extras, select
+    missing targets, then finish.  Returns (plan, error_detail).
+    """
+    params = params or {}
+    try:
+        mn = max(0, int(params.get("min", 0) or 0))
+        mx = int(params.get("max", mn)) if params.get("max") is not None else mn
+    except (TypeError, ValueError):
+        return None, "select_unselect_card params min/max are not integers"
+    if mx < mn:
+        mx = mn
+    cnt = step.get("count", "min")
+    if cnt == "min":
+        n = mn
+    elif cnt == "max":
+        n = mx
+    else:
+        if isinstance(cnt, bool):
+            return None, ".count must be min, max or an int"
+        try:
+            n = int(cnt)
+        except (TypeError, ValueError):
+            return None, ".count must be min, max or an int"
+        if n == 0 and mn > 0:
+            # 2027-01-01: an explicit empty selection is the engine -1
+            # (finish/cancel) answer on select_unselect_card; allowed when the
+            # prompt offers cancel/finish (checked by _unselect_next_action).
+            return {"empty": True, "targets": [], "auto_ok": False}, None
+        if n < mn or n > mx:
+            return None, "count=%s outside engine [min,max]=[%s,%s]" % (n, mn, mx)
+    n = max(mn, min(mx, n))
+    if n == 0:
+        # Empty selection = finish/cancel (-1 response).  It never toggles.
+        return {"empty": True, "targets": [], "auto_ok": False}, None
+    toggles = _unselect_toggle_offers(offers)
+    if not toggles:
+        return None, "no selectable/unselectable card offers"
+    if "zone" in step or "location" in step:
+        toggles = [o for o in toggles if zone_filter_matches(o, step, obs)]
+        if not toggles:
+            return None, "no select_unselect_card card offers in the requested zone"
+    names = step.get("names") if isinstance(step.get("names"), list) else []
+    single_sel = any(k in step for k in ("card", "card_id", "name_contains"))
+    if single_sel:
+        _sel = {k: step.get(k) for k in ("card", "card_id", "name_contains") if k in step}
+        pool = [o for o in toggles if _card_selector_matches(o, _sel, obs)]
+    elif names:
+        def _priority(o):
+            for i, nm in enumerate(names):
+                if _name_entry_matches_offer(nm, o):
+                    return i
+            return len(names)
+        pool = [o for o in toggles if _priority(o) < len(names)]
+        pool.sort(key=_priority)
+    else:
+        pool = list(toggles)
+    if not pool:
+        return None, "no offers match the step card selector"
+    idx = _step_offer_index(step)
+    if idx is not None:
+        if n != 1:
+            return None, "index/offer selects exactly one card; count must be 1"
+        if idx >= len(pool):
+            return None, "index=%s outside %d matching card offers" % (idx, len(pool))
+        targets = [pool[idx]]
+    else:
+        if len(pool) < n:
+            return None, "candidate shortage: need %d selected card(s), only %d match" % (n, len(pool))
+        targets = pool[:n]
+    return {"empty": False, "targets": [_unselect_identity(o) for o in targets],
+            "auto_ok": False}, None
+
+
+def _unselect_next_action(plan, prompt, offers):
+    """Next one-shot action for an active plan (toggle / finish / cancel / fail)."""
+    if prompt != "select_unselect_card":
+        if plan.get("auto_ok"):
+            return {"kind": "auto_done"}
+        return {"kind": "fail", "detail":
+                "select_unselect_card ended before all planned toggles were applied"}
+    finish, cancel = _unselect_finish_cancel(offers)
+    if plan.get("empty"):
+        if cancel is not None:
+            return {"kind": "cancel"}
+        if finish is not None:
+            return {"kind": "finish"}
+        return {"kind": "fail", "detail": "empty selection needs a cancel/finish offer"}
+    targets = list(plan.get("targets") or [])
+    target_set = set(targets)
+    toggles = _unselect_toggle_offers(offers)
+    selected = [o for o in toggles if _unselect_is_selected(o)]
+    selected_keys = set(_unselect_identity(o) for o in selected)
+    extras = [o for o in selected if _unselect_identity(o) not in target_set]
+    if extras:
+        o = extras[0]
+        new_selected = selected_keys - set([_unselect_identity(o)])
+        return {"kind": "toggle", "offer": o, "auto_ok": new_selected == target_set}
+    missing = [k for k in targets if k not in selected_keys]
+    if missing:
+        for k in missing:
+            for o in toggles:
+                if _unselect_is_selected(o):
+                    continue
+                if _unselect_identity(o) == k:
+                    new_selected = selected_keys | set([k])
+                    return {"kind": "toggle", "offer": o,
+                            "auto_ok": new_selected == target_set}
+        return {"kind": "fail", "detail":
+                "planned target card is not in the current selectable offers: %s" % missing[0]}
+    if finish is not None:
+        return {"kind": "finish"}
+    return {"kind": "fail", "detail":
+            "selection already matches the plan but finishable=false (no finish offer)"}
+
+
+def _complete_flow_step(state, step, res, prompt, obs, direct_phase=False):
+    """Shared success bookkeeping for try_execute (advance/follow/receipt)."""
+    advance(state)
+    if isinstance(step.get("follow"), list) and step.get("follow"):
+        # 0.7.13 multi-prompt bundle: follow-up prompts are answered by follow.
+        _follow = copy.deepcopy(step["follow"])
+        for _fs in _follow:
+            if isinstance(_fs, dict):
+                _fs["_resolution_of_activation"] = True
+        state.setdefault("stack", []).append({"k": "seq", "steps": _follow, "i": 0})
+    state["steps_executed"] = int(state.get("steps_executed", 0)) + 1
+    state["last_step_op"] = step.get("op")
+    state["last_step_index"] = int(state.get("steps_executed") or 0)
+    try:
+        _rec = {"n": int(state.get("steps_executed") or 0), "op": step.get("op")}
+        _rec.update(step_card_identity(step))
+        _rec.update({
+            "prompt": prompt,
+            "choice": list(res.get("choice") or []),
+            "turn": (obs or {}).get("turn") if isinstance(obs, dict) else None,
+            "phase": (obs or {}).get("phase") if isinstance(obs, dict) else None})
+        _ex = state.setdefault("executed", [])
+        _ex.append(_rec)
+        if len(_ex) > 96:
+            del _ex[:-96]
+    except Exception:
+        pass
+    _out = {"kind": "step", "step": step, "choice": res["choice"],
+            "detail": res.get("detail") or ""}
+    if direct_phase and step.get("op") == "chain":
+        _out["phase_anchored"] = True
+    if res.get("warnings"):
+        _out["warnings"] = res["warnings"]
+    return _out
+
+
+def execute_step(step, prompt, params, offers, obs=None):
+    op = step.get("op")
+    params = params or {}
+    offers = offers or []
+    if op == "select_card":
+        if prompt != "select_card":
+            return {"ok": False}
+        r = _execute_select_card(step, params, offers, obs)
+        return r or {"ok": False}
+    if op in ("effect_yes", "effect_no"):
+        if prompt not in ("select_effect_yn", "select_yesno"):
+            return {"ok": False}
+        want = "yes" if op == "effect_yes" else "no"
+        for o in offers:
+            if o.get("id") == want:
+                return {"ok": True, "choice": [want], "detail": op}
+        return {"ok": False}
+    if op == "option":
+        if prompt != "select_option":
+            return {"ok": False}
+        opts = [o for o in offers if isinstance(o, dict) and o.get("kind") == "option"]
+        idx = int(step.get("index", 0))
+        if 0 <= idx < len(opts):
+            return {"ok": True, "choice": [_offer_id(opts[idx])], "detail": "option %d" % idx}
+        return {"ok": False}
+    if op == "position":
+        if prompt != "select_position":
+            return {"ok": False}
+        want = step.get("position")
+        for o in offers:
+            if o.get("kind") == "position" and want in str(o.get("label") or ""):
+                return {"ok": True, "choice": [_offer_id(o)], "detail": want}
+        return {"ok": False}
+    if op == "place":
+        if prompt not in ("select_place", "select_disfield"):
+            return {"ok": False}
+        return _execute_place(step, params, offers) or {"ok": False}
+    if op == "chain_pass":
+        if prompt != "select_chain":
+            return {"ok": False}
+        if bool((params or {}).get("any_forced")):
+            return {"ok": False}
+        if any(isinstance(o, dict) and str(o.get("id")) == "no" for o in offers or []):
+            return {"ok": True, "choice": ["no"], "detail": "chain_pass"}
+        return {"ok": False}
+    o, _warn = _match_kind_offer_ex(step, prompt, offers, obs)
+    if o is None:
+        return {"ok": False}
+    res = {"ok": True, "choice": [_offer_id(o)], "detail": str(o.get("label") or "")[:120]}
+    if _warn:
+        res["warnings"] = [_warn]
+    return res
+
+
+def _execute_auto_select_card(spec, params, offers):
+    cands = [o for o in offers or [] if isinstance(o, dict) and o.get("kind") == "card"]
+    if not cands:
+        return None
+    cands = _filter_disable_targets(cands, params, offers)
+    if not cands:
+        return None
+    hint = spec.get("hint_name")
+    if hint and params.get("hint_name") != hint:
+        return None
+    names = spec.get("names") or []
+    chosen = []
+    used = set()
+    for nm in names:
+        for o in cands:
+            if o.get("id") in used:
+                continue
+            if _name_entry_matches_offer(nm, o):
+                chosen.append(o)
+                used.add(o.get("id"))
+                break
+    for o in cands:
+        if o.get("id") not in used:
+            chosen.append(o)
+            used.add(o.get("id"))
+    mn = int(params.get("min", 0) or 0)
+    mx = int(params.get("max", mn) or 0)
+    # auto.select_card follows the same omission/assertion rule as a step.
+    cnt = spec.get("count", None)
+    if cnt is None:
+        cnt = "min"
+    if cnt == "min":
+        n = mn
+    elif cnt == "max":
+        n = mx
+    else:
+        try:
+            n = int(cnt)
+        except (TypeError, ValueError):
+            return None
+        if n < mn or n > mx:
+            return None
+    n = max(mn, min(mx, n))
+    if n == 0:
+        return {"ok": True, "choice": []} if params.get("cancelable") else None
+    if len(chosen) < n:
+        return None
+    return {"ok": True, "choice": [_offer_id(o) for o in chosen[:n]],
+            "detail": "auto select_card names=" + ",".join(str(x) for x in names[:3])}
+
+
+def select_chain_auto_offer(auto, offers):
+    """0.7.3.7: pre-written auto select_chain names (chain offers only)."""
+    if not isinstance(auto, dict):
+        return None
+    spec = auto.get("select_chain")
+    if not isinstance(spec, dict):
+        return None
+    names = spec.get("names") or []
+    if not isinstance(names, list):
+        return None
+    for nm in names:
+        for o in offers or []:
+            if not isinstance(o, dict):
+                continue
+            if str(o.get("kind") or "") != "chain":
+                continue
+            if _name_entry_matches_offer(nm, o):
+                return o
+    return None
+
+
+def execute_auto(auto, prompt, params, offers, obs=None):
+    auto = auto or {}
+    params = params or {}
+    offers = offers or []
+    if prompt == "select_chain":
+        o = select_chain_auto_offer(auto, offers)
+        if o is not None:
+            return {"ok": True, "choice": [_offer_id(o)], "auto": "select_chain"}
+        return None
+    if prompt == "select_card":
+        spec = auto.get("select_card")
+        if not isinstance(spec, dict):
+            return None
+        r = _execute_auto_select_card(spec, params, offers)
+        if not r:
+            return None
+        r["auto"] = "select_card"
+        return r
+    if prompt == "select_option":
+        spec = auto.get("select_option")
+        if not isinstance(spec, dict):
+            return None
+        opts = [o for o in offers if isinstance(o, dict) and o.get("kind") == "option"]
+        idx = int(spec.get("index", 0))
+        if 0 <= idx < len(opts):
+            return {"ok": True, "choice": [_offer_id(opts[idx])], "auto": "select_option"}
+        return None
+    if prompt in ("select_effect_yn", "select_yesno"):
+        spec = auto.get("select_yesno") if prompt == "select_yesno" else None
+        if not isinstance(spec, dict):
+            spec = auto.get("select_effect_yn")
+        if not isinstance(spec, dict):
+            return None
+        want = "yes" if spec.get("yes") else "no"
+        if any(o.get("id") == want for o in offers):
+            return {"ok": True, "choice": [want], "auto": prompt}
+        return None
+    if prompt == "select_position":
+        spec = auto.get("select_position")
+        if not isinstance(spec, dict):
+            return None
+        want = spec.get("position")
+        for o in offers:
+            if o.get("kind") == "position" and want in str(o.get("label") or ""):
+                return {"ok": True, "choice": [_offer_id(o)], "auto": "select_position"}
+        return None
+    return None
+
+
+def step_targets_prompt(step, prompt):
+    return prompt in (OP_PROMPTS.get(step.get("op")) or ())
+
+
+def select_chain_offer_for(step, offers, obs=None):
+    """0.7.3.7: return the chain offer the flow's next step would answer, or None.
+
+    Side-effect free: used by the manager to decide whether to give a
+    select_chain window to the flow (pre-written self-chain combo) or fall back
+    to the normal single-step LLM (F-01)."""
+    if not isinstance(step, dict):
+        return None
+    if "select_chain" not in (OP_PROMPTS.get(step.get("op")) or ()):
+        return None
+    try:
+        return _match_kind_offer(step, "select_chain", offers or [], obs)
+    except Exception:
+        return None
+
+
+_BAILOUT_OPS = ("activate", "summon", "spsummon")
+
+
+def _bailout_card_present(step, obs):
+    """0.7.43: the step's card is visible in our hand/field (but no offer)."""
+    cid = step.get("card_id")
+    nm = step.get("card")
+    you = (obs or {}).get("you") or {}
+    for key in ("hand", "monster_zones", "spell_zones"):
+        for c in (you.get(key) or []):
+            if not isinstance(c, dict):
+                continue
+            if cid is not None and c.get("id") == cid:
+                return True
+            if isinstance(nm, str) and nm != "any" and c.get("name") == nm:
+                return True
+    return False
+
+
+def _bailout_blocked(step, prompt, obs, auto=True):
+    """0.7.43: step that SHOULD have mapped to this prompt but did not."""
+    if step.get("critical"):
+        return True
+    if not auto:
+        return False
+    if step.get("op") not in _BAILOUT_OPS:
+        return False
+    if prompt not in (OP_PROMPTS.get(step.get("op")) or ()):
+        return False
+    return _bailout_card_present(step, obs)
+
+
+def try_execute(state, prompt, params, offers, obs, bailout=False, bailout_auto=None,
+                opp_actions=None):
+    """Map the next step (or auto sub-decision) to the current legal offers.
+
+    Returns {"kind": "done"} | {"kind": "step", choice, step, detail} |
+            {"kind": "auto", choice, detail, auto} |
+            {"kind": "interrupt", reason, step, detail}.
+    Caller advances? No: step/auto already advanced the stack before return.
+    """
+    skipped = 0
+    while skipped <= MAX_STEPS:
+        step = peek(state, obs, prompt=prompt, opp_actions=opp_actions)
+        if step is None:
+            return {"kind": "done"}
+        _direct_phase = bool((state.get("stack") or [])
+                             and state["stack"][-1].get("k") == "phase")
+        if step.get("op") == "announce":
+            # dryrun-only declaration modeling.  The live controller never gets
+            # announce_card prompts (WindBot's own AI answers the real
+            # declaration), so skip this step at runtime.
+            advance(state)
+            skipped += 1
+            continue
+        if step.get("op") == "opponent":
+            _ev = match_opponent_step(step, obs, opp_actions=opp_actions, state=state)
+            if _ev is not None:
+                _mark_opp_seen(state, _ev)
+                state["last_opponent_match"] = {
+                    k: _ev.get(k) for k in ("id", "kind", "name", "card_id", "source")
+                    if _ev.get(k) is not None}
+                advance(state)
+                skipped += 1
+                continue
+            _kind = (step.get("match") or {}).get("kind")
+            if _scope_on_mismatch(state) == "interrupt":
+                return {"kind": "interrupt", "reason": "opponent_scope_not_matched",
+                        "step": step,
+                        "detail": "opponent action did not match match.kind=%s" % _kind}
+            if not _skip_scope(state):
+                advance(state)
+            skipped += 1
+            continue
+        if step.get("when") and not check_when(step.get("when"), obs):
+            # 2026-12-31 hard rule: no optional skipping.  A committed plan
+            # whose step condition is false interrupts (replan); it never
+            # silently skips ahead.
+            return {"kind": "interrupt", "reason": "step_precondition_false",
+                    "step": step, "detail": "step when condition is false"}
+        _po = step.get("prompt_only")
+        if isinstance(_po, list) and _po and prompt not in _po:
+            return {"kind": "interrupt", "reason": "prompt_only_mismatch",
+                    "step": step, "detail": "step only allowed on %s, current prompt is %s" % (
+                        ",".join(str(x) for x in _po), prompt)}
+        if step.get("op") == "assert":
+            # 2026-12-31 assert: a checkpoint, not a prompt answer.  Evaluated
+            # only once the previous action's resolution prompts are drained
+            # (an AUTO prompt is answered by flow.auto first); otherwise a
+            # post-attack assert could fire before battle damage is applied.
+            if prompt not in AUTO_PROMPTS:
+                _base = state.get("assert_baseline")
+                if not isinstance(_base, dict):
+                    _base = capture_assert_baseline(obs)
+                    state["assert_baseline"] = _base
+                _ev = evaluate_assert(step, obs, _base)
+                _out = ("pass" if _ev.get("status") == "pass"
+                        else ("unknown" if _ev.get("status") == "unknown" else "fail"))
+                state.setdefault("_assert_results", []).append({
+                    "outcome": _out, "id": step.get("id"), "label": _ev.get("label"),
+                    "message": _ev.get("message"), "checks": (_ev.get("checks") or [])[:12]})
+                if _out == "pass":
+                    advance(state)
+                    skipped += 1
+                    continue
+                return {"kind": "interrupt", "reason": "assert_failed", "step": step,
+                        "detail": _ev.get("message"), "assert": _ev}
+            # AUTO prompt: fall through; the normal path below answers it with
+            # flow.auto or reports prompt_mismatch when no auto mapping exists.
+        # 2027-01-01 select_unselect_card: one select_card step answers the
+        # engine toggle loop.  The plan state machine lives in the flow state;
+        # the select_card step is consumed only when the target set is reached
+        # and the engine accepted finish (or auto-proceeded after the last
+        # toggle).
+        _upan = state.get("unselect_plan")
+        if _upan is not None or (prompt == "select_unselect_card"
+                                 and step.get("op") == "select_card"):
+            if _upan is None:
+                _upan, _uerr = _build_unselect_plan(step, params, offers, obs)
+                if _uerr or _upan is None:
+                    return {"kind": "interrupt", "reason": "step_no_legal_mapping",
+                            "step": step,
+                            "detail": "select_unselect_card: " + str(_uerr or "no plan")}
+                state["unselect_plan"] = _upan
+            _uact = _unselect_next_action(_upan, prompt, offers)
+            _ukind = _uact.get("kind")
+            if _ukind == "auto_done":
+                state.pop("unselect_plan", None)
+                _complete_flow_step(state, step, {"choice": []}, prompt, obs,
+                                     _direct_phase)
+                continue
+            if _ukind == "fail":
+                state.pop("unselect_plan", None)
+                return {"kind": "interrupt", "reason": "step_no_legal_mapping",
+                        "step": step,
+                        "detail": "select_unselect_card: " + str(_uact.get("detail") or "")}
+            if _ukind in ("finish", "cancel"):
+                state.pop("unselect_plan", None)
+                _ures = {"choice": [_ukind],
+                         "detail": "select_card on select_unselect_card: " + _ukind}
+                return _complete_flow_step(state, step, _ures, prompt, obs,
+                                           _direct_phase)
+            _uo = _uact.get("offer") or {}
+            state["unselect_plan"] = {"targets": list(_upan.get("targets") or []),
+                                       "empty": bool(_upan.get("empty")),
+                                       "auto_ok": bool(_uact.get("auto_ok"))}
+            return {"kind": "step", "step": step, "choice": [_offer_id(_uo)],
+                    "detail": "select_card on select_unselect_card: toggle %s"
+                              % str(_uo.get("id"))}
+        res = execute_step(step, prompt, params, offers, obs)
+        if res.get("ok"):
+            return _complete_flow_step(state, step, res, prompt, obs, _direct_phase)
+        if bailout and _bailout_blocked(step, prompt, obs, auto=(True if bailout_auto is None else bool(bailout_auto))):
+            # 0.7.43 flow bailout: the card is right there but no legal offer maps
+            # (activation condition unmet, zone full, ...).  Do not silently skip
+            # the rest of the plan; hand this decision point straight back to LLM.
+            return {"kind": "interrupt", "reason": "flow_blocked_bailout",
+                    "step": step,
+                    "detail": "card in visible hand/field but no legal offer maps to the step -> bail out to LLM"}
+        if step_targets_prompt(step, prompt):
+            return {"kind": "interrupt", "reason": "step_no_legal_mapping",
+                    "step": step, "detail": "no legal offer maps to this step"}
+        if prompt in AUTO_PROMPTS:
+            ar = execute_auto(state.get("auto"), prompt, params, offers, obs)
+            if ar and ar.get("ok"):
+                state["auto_executed"] = int(state.get("auto_executed", 0)) + 1
+                return {"kind": "auto", "choice": ar["choice"],
+                        "detail": ar.get("detail") or "", "auto": ar.get("auto")}
+        # 2026-12-31 forced single-offer auto (parameter-omission family): a
+        # unique option / a yes-no prompt without a 'no' offer needs no written
+        # step -- the engine's answer is forced.  An explicit flow.auto mapping
+        # for this prompt stays an assertion (a failed auto is not replaced).
+        if prompt in FORCED_SINGLE_PROMPTS and not auto_declared(state.get("auto"), prompt):
+            fc = forced_single_choice(prompt, offers)
+            if fc:
+                state["auto_executed"] = int(state.get("auto_executed", 0)) + 1
+                return {"kind": "auto", "choice": fc,
+                        "detail": "forced unique offer (no step needed)",
+                        "auto": "forced_unique"}
+        if step.get("op") == "phase":
+            _ph = step.get("phase")
+            _ow = step.get("owner") or "you"
+            return {"kind": "interrupt", "reason": "phase_anchor_not_matched",
+                    "step": step,
+                    "detail": ("phase 锚未命中：phase=%s owner=%s；当前 obs.phase=%s "
+                               "turn_player=%s prompt=%s。严格顺序：锚前的中间 prompt 必须由"
+                               "前序块/flow.auto/policy 覆盖，否则中断交 LLM replan；"
+                               "phase 头不消耗 prompt，也不是安装条件")
+                              % (_ph, _ow, (obs or {}).get("phase"),
+                                 (obs or {}).get("turn_player"), prompt)}
+        return {"kind": "interrupt", "reason": "prompt_mismatch",
+                "step": step, "detail": "next step is for %s, current prompt is %s" % (
+                    ",".join(OP_PROMPTS.get(step.get("op")) or ()), prompt)}
+    return {"kind": "interrupt", "reason": "too_many_optional_skips",
+            "step": peek(state, obs, prompt=prompt, opp_actions=opp_actions),
+            "detail": "optional skip limit exceeded"}
+
+
+def mechanic_choice(prompt, params, offers):
+    """Deterministic choice for prompts the real engine asks but neither the
+    flow DSL nor the controller deliberately decides (dryrun
+    mechanic-defaults.ts).  Only select_place / select_disfield reach the
+    controller with real offers; mirror the dryrun rule: take the first
+    ``count`` legal place offers in offer order (WindBot-style default)."""
+    if prompt not in ("select_place", "select_disfield"):
+        return None
+    try:
+        count = max(1, int((params or {}).get("count") or 1))
+    except Exception:
+        count = 1
+    ids = [str(o.get("id")) for o in (offers or [])
+           if isinstance(o, dict) and o.get("kind") == "place" and o.get("id")]
+    if len(ids) < count:
+        return None
+    return ids[:count]
+
+
+def consume_leading_choice_duplicate(state, prompt, params, offers, obs, choice,
+                                      opp_actions=None):
+    """0.7.39: consume a flow's leading step when it merely repeats this choice.
+
+    An LLM answer often carries both ``choice`` (the action it is taking now)
+    and a freshly authored ``flow`` whose step 1 is the *same* action
+    (round-26 ebaf T9 大黄蜂 activate; round-27 52c7 T6 mp2).  The choice is
+    returned to WindBot after installation, so without this the next decision
+    asks the flow for the same action again -> step_no_legal_mapping /
+    prompt_mismatch -> replan / abandon.
+
+    Returns ``(state, consumed)``.  ``state`` is a deep copy advanced past the
+    duplicated leading step only when the flow maps that step to exactly the
+    choice already being returned; otherwise the input state is returned
+    unchanged (no mutation)."""
+    try:
+        s2 = copy.deepcopy(state)
+        r = try_execute(s2, prompt, params, offers, obs, opp_actions=opp_actions)
+        if r.get("kind") in ("step", "auto") and list(r.get("choice") or []) == list(choice or []):
+            return s2, True
+    except Exception:
+        pass
+    return state, False
+
+
+def derive_entry_choice(doc, prompt, params, offers, obs, opp_actions=None):
+    """2027-01-01 choice-optional contract: derive the answer to the CURRENT
+    prompt from the flow's executable entry.
+
+    The mapping is the SAME try_execute used for install-time leading-step
+    dedup, so the derived answer is exactly what the first executable step
+    would play:
+      * plain flow: first executable step (leading control nodes resolved);
+        an auto / forced-unique answer counts as the entry;
+      * phase anchor: the first step inside the matched anchor (try_execute
+        enters the block only when the anchor's phase/surface matches the
+        current prompt; a non-matching anchor is a located error);
+      * resume: the text parser already flattened the continuation, so the
+        entry is the first executable step after `resume`.
+
+    Pure: runs on a fresh state, never mutates the document or a live flow.
+    Returns {ok: True, choice, kind: step|auto, source, step, detail} or
+    {ok: False, reason, step, detail}; the caller annotates the step to a
+    1-based source line with flow_locate.annotate_errors.
+    """
+    try:
+        # Fresh STATE but reference the caller's step objects: try_execute only
+        # advances state frames / appends copies, so the doc is not mutated and
+        # the returned step can be located by identity (step_path_of) for a
+        # 1-based source line on derivation errors.
+        _doc = doc if isinstance(doc, dict) else {}
+        st = new_state(_doc, "derive_entry")
+        st["stack"] = [{"k": "seq", "steps": _doc.get("steps") or [], "i": 0}]
+        r = try_execute(st, prompt, params if isinstance(params, dict) else {},
+                        list(offers or []), obs if isinstance(obs, dict) else {},
+                        opp_actions=opp_actions)
+    except Exception as exc:
+        return {"ok": False, "reason": "derive_error",
+                "detail": (type(exc).__name__ + ": " + str(exc))[:240],
+                "step": None}
+    if isinstance(r, dict) and r.get("kind") in ("step", "auto"):
+        return {"ok": True, "choice": list(r.get("choice") or []),
+                "kind": r.get("kind"),
+                "source": ("flow_entry" if r.get("kind") == "step"
+                           else ("auto:" + str(r.get("auto") or "auto"))),
+                "step": r.get("step") if isinstance(r.get("step"), dict) else None,
+                "detail": str(r.get("detail") or "")[:200]}
+    if isinstance(r, dict) and r.get("kind") == "done":
+        return {"ok": False, "reason": "flow_entry_empty",
+                "detail": "flow 的可执行入口为空：没有步骤能回答当前 prompt",
+                "step": None}
+    r = r if isinstance(r, dict) else {}
+    return {"ok": False,
+            "reason": str(r.get("reason") or "flow_entry_unmapped"),
+            "detail": str(r.get("detail") or "")[:300],
+            "step": r.get("step") if isinstance(r.get("step"), dict) else None}
+
+
+def step_path_of(doc, target):
+    """Locate a step dict by identity and return its JSON path (or None).
+
+    Used to attach a 1-based source line to choice-derivation errors (the
+    derived entry step lives in the same document object handed to compile).
+    """
+    if not isinstance(doc, dict) or not isinstance(target, dict):
+        return None
+
+    def walk(steps, where):
+        if not isinstance(steps, list):
+            return None
+        for i, s in enumerate(steps):
+            if not isinstance(s, dict):
+                continue
+            w = "%s[%d]" % (where, i)
+            if s is target:
+                return w
+            for key in ("follow", "then", "else", "steps"):
+                r = walk(s.get(key), w + "." + key)
+                if r:
+                    return r
+            for ci, case in enumerate(s.get("cases") or []):
+                r = walk((case or {}).get("steps"), "%s.cases[%d].steps" % (w, ci))
+                if r:
+                    return r
+            r = walk(s.get("default"), w + ".default")
+            if r:
+                return r
+        return None
+
+    return walk(doc.get("steps"), "steps")
+
+
+def _strip_runtime_keys(obj):
+    if isinstance(obj, dict):
+        return dict((k, _strip_runtime_keys(v)) for k, v in obj.items()
+                    if not str(k).startswith("_"))
+    if isinstance(obj, list):
+        return [_strip_runtime_keys(x) for x in obj]
+    return obj
+
+
+def step_path_by_value(doc, target):
+    """Locate a step by STRUCTURAL equality (runtime stack steps are deep copies
+    and cannot be matched by identity).  Runtime-internal _keys are ignored."""
+    if not isinstance(doc, dict) or not isinstance(target, dict):
+        return None
+    want = _strip_runtime_keys(target)
+
+    def walk(steps, where):
+        if not isinstance(steps, list):
+            return None
+        for i, s in enumerate(steps):
+            if not isinstance(s, dict):
+                continue
+            w = "%s[%d]" % (where, i)
+            if _strip_runtime_keys(s) == want:
+                return w
+            for key in ("follow", "then", "else", "steps"):
+                r = walk(s.get(key), w + "." + key)
+                if r:
+                    return r
+            for ci, case in enumerate(s.get("cases") or []):
+                r = walk((case or {}).get("steps"), "%s.cases[%d].steps" % (w, ci))
+                if r:
+                    return r
+            r = walk(s.get("default"), w + ".default")
+            if r:
+                return r
+        return None
+
+    return walk(doc.get("steps"), "steps")
+
+
+def describe(state, obs, limit=5):
+    """Compact description of a flow for prompts/logs (no secrets)."""
+    lines = ["flow_id=%s source=%s 已执行=%s 自动子决策=%s 中断=%s 重规划=%s" % (
+        state.get("flow_id"), state.get("source"), state.get("steps_executed", 0),
+        state.get("auto_executed", 0), state.get("interrupts", 0), state.get("replans", 0))]
+    # peek() mutates stack as it resolves control nodes; work on a copy.
+    copied = copy.deepcopy(state)
+    shown = 0
+    while shown < limit:
+        st = peek(copied, obs)
+        if st is None:
+            break
+        lines.append("step: " + json.dumps(st, ensure_ascii=False)[:220])
+        advance(copied)
+        shown += 1
+    return lines
+
+
+# 0.7.15: pre-main phase policy (ygo-phase-policy/1) — declare which phases
+# before Main1 deserve an action.  Everything else in Draw/Standby auto-passes
+# (no deliberation); windows match phase + hand/state conditions + offer card.
+PHASE_SCHEMA = "ygo-phase-policy/1"
+PHASE_MODES = ("auto_pass", "ask")
+PHASE_PHASES = ("Draw", "Standby")
+
+
+def phase_plan_errors(plan, where="phase_policy"):
+    errors = []
+    if not isinstance(plan, dict):
+        return [where + " must be an object"]
+    for k in plan:
+        if k not in ("schema", "mode", "windows", "note"):
+            errors.append(where + " has unknown field " + str(k))
+    if plan.get("schema") not in (None, PHASE_SCHEMA):
+        errors.append(where + ".schema must be " + repr(PHASE_SCHEMA))
+    if plan.get("mode", "auto_pass") not in PHASE_MODES:
+        errors.append(where + ".mode must be one of " + "/".join(PHASE_MODES))
+    wins = plan.get("windows")
+    if not isinstance(wins, list):
+        errors.append(where + ".windows must be a list")
+        return errors
+    if len(wins) > 30:
+        errors.append(where + ": too many windows (max 30)")
+    seen = set()
+    for i, w in enumerate(wins):
+        ww = "%s.windows[%d]" % (where, i)
+        if not isinstance(w, dict):
+            errors.append(ww + " must be an object")
+            continue
+        for k in w:
+            if k not in ("id", "action", "cards", "card", "phase_in", "when", "note"):
+                errors.append(ww + " has unknown field " + str(k))
+        wid = w.get("id")
+        if not isinstance(wid, str) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$", wid or ""):
+            errors.append(ww + ".id must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+        elif wid in seen:
+            errors.append(ww + ".id duplicate: " + wid)
+        else:
+            seen.add(wid)
+        if w.get("action") not in RESPONSE_ACTIONS:
+            errors.append(ww + ".action must be one of " + "/".join(RESPONSE_ACTIONS))
+        pi = w.get("phase_in")
+        if not isinstance(pi, list) or not pi or any(x not in PHASE_PHASES for x in pi):
+            errors.append(ww + ".phase_in must be a non-empty list of " + "/".join(PHASE_PHASES))
+        cards = _response_window_cards(w)
+        if w.get("action") == "respond" and not cards:
+            errors.append(ww + " respond needs cards")
+        if "when" in w:
+            _validate_when(w.get("when"), ww + ".when", errors)
+        if "note" in w and (not isinstance(w.get("note"), str) or len(w.get("note")) > 300):
+            errors.append(ww + ".note must be a string <= 300 chars")
+    return errors
+
+
+def validate_phase_plan(plan, where="phase_policy"):
+    errs = phase_plan_errors(plan, where)
+    if errs:
+        raise FlowError(errs)
+    return plan
+
+
+def evaluate_phase_plan(plan, prompt, params, offers, obs):
+    """Evaluate the pre-main phase policy on our own Draw/Standby select_chain."""
+    if not isinstance(plan, dict) or prompt != "select_chain":
+        return None
+    obs = obs or {}
+    if obs.get("turn_player") != "you":
+        return None
+    phase = obs.get("phase")
+    if phase not in PHASE_PHASES:
+        return None
+    if bool((params or {}).get("any_forced")):
+        return None
+    offers = [o for o in (offers or []) if isinstance(o, dict)]
+    ids = set(str(o.get("id")) for o in offers)
+    chain_offers = [o for o in offers
+                    if str(o.get("kind") or "") == "chain" and str(o.get("id")) != "no"]
+    for w in plan.get("windows") or []:
+        if not isinstance(w, dict):
+            continue
+        if phase not in (w.get("phase_in") or []):
+            continue
+        when = w.get("when") or {}
+        if when and not check_when(when, obs):
+            continue
+        cards = _response_window_cards(w)
+        matched = []
+        for o in chain_offers:
+            nm = _offer_name(o)
+            if cards:
+                if nm and any(nm == c or c in nm for c in cards):
+                    matched.append(o)
+            else:
+                matched.append(o)
+        if not matched:
+            continue
+        action = w.get("action") or "ask"
+        reason = str(w.get("note") or "")[:200]
+        if action == "pass":
+            if "no" in ids:
+                return {"decision": "pass", "choice": ["no"], "rule_id": w.get("id"),
+                        "reason": reason}
+            continue
+        if action == "ask":
+            return {"decision": "ask", "rule_id": w.get("id"), "reason": reason}
+        return {"decision": "respond", "choice": [str(matched[0].get("id"))],
+                "rule_id": w.get("id"), "card": _offer_name(matched[0]), "reason": reason}
+    if str(plan.get("mode") or "auto_pass") == "auto_pass" and "no" in ids:
+        return {"decision": "pass", "choice": ["no"], "rule_id": "phase_auto_pass",
+                "reason": "own pre-main phase: no phase window matched -> auto pass"}
+    return None
+
+
+def phase_plan_lines(plan, prompt=None, obs=None):
+    lines = []
+    if not isinstance(plan, dict):
+        return lines
+    wins = plan.get("windows") or []
+    lines.append("阶段策略 phase_policy mode=%s windows=%d（自己回合 Draw/Standby：未命中→auto pass 不调 LLM）" % (
+        plan.get("mode", "auto_pass"), len(wins)))
+    for w in wins[:10]:
+        if not isinstance(w, dict):
+            continue
+        lines.append("- %s [%s] phases=%s cards=%s when=%s%s" % (
+            w.get("id"), w.get("action"), ",".join(w.get("phase_in") or []),
+            ",".join(_response_window_cards(w)[:4]) or "-",
+            json.dumps(w.get("when") or {}, ensure_ascii=False, separators=(",", ":")),
+            (" note=" + str(w.get("note"))[:60]) if w.get("note") else ""))
+    lines.append('阶段规划必须产出完整 flow 文件（不是只写 phase_policy/plan 文本）：在当前回合用 flow_file 提交 ygo-flow/1，包含要发动的卡/动作及之后所有必然后续 prompt（select_option/select_card/select_chain/select_effect_yn/select_position 等）的结算步骤；可用 follow 或 flow.auto + resolution_fallback。先 flow_tool write→compile/dryrun，通过后提交。phase_policy 仅作 Draw/Standby select_chain 窗口自动响应的补充：{"schema":"ygo-phase-policy/1","mode":"auto_pass","windows":[...]}。')
+    lines.append("阶段窗口按 phase + 手牌/场面条件（when 可用 you_hand_names_any 等）+ offer 卡名匹配；respond=自动发该卡，ask=交 LLM，pass=自动不连锁。自己回合 Draw/Standby 默认全部 pass。")
+    return lines

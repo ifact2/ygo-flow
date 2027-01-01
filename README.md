@@ -1,0 +1,192 @@
+# ygo-flow
+
+> **⚠️ Active development / 高频开发中 — main 直推，无稳定性保证。**
+> This repository is under active development. Changes are pushed directly to `main`; breaking changes may land at any time. There are no stability guarantees and no versioned releases yet. The Python API and the `ygo-flow-text/3.0` DSL syntax may change without notice — do not depend on it in production. Versioning will be introduced once the design stabilises.
+> **本仓库处于高频开发阶段**：所有修改直接推到 `main`，可能随时出现破坏性变更；**没有稳定性保证，也还没有版本化发布**，API / DSL 语法可能随时变化，不建议用于生产依赖；稳定后再引入版本管理。
+
+> **代码状态（2027-01-01 同步）**：`ygo_flow/` 已同步 YgoPlayer 主仓的 3.0 文本 DSL、canonical 校验/执行器、编译器（`flow_compile`）、行号定位、静态检查、flow work/library/review 工具与 dryrun HTTP 客户端。私有 L3 控制器（manager / pilot / 默认决策链 / 经验脚本 / P6 复盘）和卡牌契约数据不在本仓库。
+> 文档描述的设计仍比本仓库代码更宽（真实引擎推演在独立的 `ygo-flow-dryrun` 仓库；卡牌契约库与完整控制器为私有）。
+
+> **非官方项目。** 与 Konami 无关联，未获其认可或赞助。“Yu-Gi-Oh!”是 Konami Digital Entertainment 的商标。本仓库不包含任何卡牌数据库、Lua 脚本、卡文、卡图、禁限表或其他游戏素材；示例 flow 中的卡名只是提名性引用，卡数据由使用者自备。
+
+**English brief.** This repository is the MIT-licensed L1 plan layer: a bare-body `ygo-flow-text/3.0` DSL, the canonical `ygo-flow/1` validator/executor, a static semantic checker, source-line error localization, and flow sandbox/library helpers. The L2 real-OCGCore snapshot dry-runner lives in `ygo-flow-dryrun` (AGPL-3.0-or-later). The L3 controller, default decision chain, experience scripts, P6 review and card-contract data remain private. The code is being synced from the private YgoPlayer workspace; expect active changes on `main`.
+
+`ygo-flow` 是面向「验证器在环（verifier-in-the-loop）」决斗 agent 的**计划 DSL + 校验层**：LLM 不再逐步回答每个机械提示（“选哪张连锁”“选哪张卡”“是/否”“哪个选项”），而是写一份 **flow** —— 一段可检查、可推演、可中断回退的多步计划。引擎只按真实合法 offers 裁决；计划映射不上就中断，交回 LLM 重规划或续写。
+
+整体分三层：
+
+- **L1 ygo-flow（本仓库，MIT）**：flow 的书写/表示（3.0 文本 DSL 与 canonical `ygo-flow/1` JSON）、静态校验、行号定位、中断语义。
+- **L2 ygo-flow-dryrun（另一仓库，AGPL-3.0-or-later）**：把真实对局中局快照恢复进新的 OCGCore WASM 实例，用**真实引擎**逐步推演 flow；有快照时 `compile` 的结果就是“证明”。
+- **L3 控制器（私有 YgoPlayer 主仓，不在本仓库）**：flow 文件工具、提交/安装/中断/replan/续写、经验脚本、P6 复盘、卡牌契约库、快照抓取与运行期默认决策链。
+
+## 文档索引（2027-01-01）
+
+| 文档 | 内容 |
+| --- | --- |
+| [docs/design-20270101.md](docs/design-20270101.md) | 2027-01-01 总体设计与数据流（compile=证明、同源、默认链、生命周期、RFC 愿景） |
+| [docs/flow-text-3.0.md](docs/flow-text-3.0.md) | `ygo-flow-text/3.0` 文本 DSL 规范摘要（裸正文、chain/opp/phase/resume、省略族、错误码） |
+| [docs/card-contracts.md](docs/card-contracts.md) | 卡牌行为契约库（172 卡，Lua 静态提取 + 真实推演校准，三层注入） |
+| [CHANGELOG.md](CHANGELOG.md) | 本仓库文档/骨架变更记录 |
+| [docs/dsl.md](docs/dsl.md) | **2026-12-27 历史** `ygo-flow/1` JSON 字段参考；现行 3.0 文本语义见 `docs/flow-text-3.0.md` 与 `skills/ygo-flow-dsl/` |
+| [docs/performance.md](docs/performance.md) + [docs/performance-data.json](docs/performance-data.json) | 2026-12-27 的 LLM 决策耗时实测与推导数据 |
+| [docs/skill-authoring.md](docs/skill-authoring.md) | 2026-12-27 的技能编写方法（测量 → 契约 → 校验循环） |
+| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 上游归属与许可说明 |
+
+## 2027-01-01 设计速览
+
+### 1. flow 是意图声明（3.0 文本 DSL）
+
+flow 文件是一段**裸语句序列**，直接写 `activate` / `summon` / `chain` / `if` / `while` / `resume` 等，不再有 `schema/id/deck/when/require/steps { }` 外壳（运行/安装条件归经验脚本）。主要语法：
+
+- **动作组**：`activate` / `summon` / `spsummon` / `set_monster` / `set_spell` / `reposition`；`chain 卡名 { cost { ... } effect { ... } }` 表示我方连锁；`opp chain 卡名 { ... }` 表示预期对手动作。
+- **`opp` 双语义 / 对方作用域**：`opp chain`、`opp phase`、`opp <action>` 把对手动作写进计划。dryrun 由真实引擎驱动对手从合法 offers 执行匹配动作；运行期只匹配真实对手动作、只执行我方步骤；不匹配/超时按 `on_mismatch=skip`（默认，跳过整个 scope）或 `on_mismatch=interrupt`（交 LLM replan）。
+- **阶段锚定**：`phase <name> { ... }` 与 `opp phase <name> [on_mismatch=...] { ... }`（Draw/Standby/Main1/Battle/Main2/End）。阶段头是执行锚点，不是安装条件，也不消耗 prompt；锚前有未覆盖的中间 prompt 会 `phase_anchor_not_matched` 中断。
+- **续写 `resume`**：退出点插一个裸 `resume` 关键字（不带花括号）。`resume` 之前是已执行上下文/骨架（不编译、不重放），之后按嵌套块时序展开为可执行续写；最多一个，不能写在 `if/while/branch/scope/opp` 假设块里。
+- **`return unknown`**：唯一合法的提前结束（必须是最后一条可执行语句），编译为 `resolution_cut`/`continuation_required`；只有在行动中已实际引入未知信息（抽卡身份 `drawn_card_identity` / 对方隐藏选择 `opponent_unknown_choice`）时才被真实引擎接受。
+- **注释**：行首/行尾 `# ...` 抽取为顶层 `annotations`（不参与执行）；`# @note: ...` 仍附回该步骤的 legacy `note`。
+- **控制流与环境**：`if` / `else` / `while` / `branch` / 步骤级 `when`；只读环境共 33 个键（文本层合并成 26 个变量写法，数值用比较符），只支持 `and`，不支持 `or`、算术或用户变量。运行期未知按 false（安全侧）；步骤 `when` 不成立是**中断**，不是跳过。
+- **`assert` 检查点**：在上一动作结算、回到自由决策点后，用真实 dryrun/运行期状态证伪模型预期（数值、卡区、`all/any/not` 组合）；失败 `assert_failed` → 带行号打回或运行期 replan。
+- **参数省略族**：**省略 = 按引擎唯一合法值 / 经验默认 / 机械默认；写了 = 显式断言（写错带 1-based 行号报错）**。`select_card` 的 `count` 在引擎固定数量时可省略，多选写 `count=min|max|N`；`select_option` 唯一选项或 `select_effect_yn/select_yesno` 只有 yes 时自动结算（`forced_unique`）；卡名不能省略。省略不绕过逐行动结算完整性。
+- **choice 可省（flow-required 终稿）**：省略 `choice` 时从 flow 的可执行入口推导当前回答（普通首步 / phase 锚定内首步 / resume 后首条可执行步骤）；写了 `choice` 就必须与推导入口一致，否则 `choice_flow_mismatch` / `flow_entry_unmapped`（带行号）打回。非 flow 应急单步路径 `choice` 仍必填。
+- **行号错误**：语法/校验/引擎错误均带 1-based `line`/`column`/`snippet`/`reason`/`code`/`path`。例如 chain 块内写了不支持语句报 `chain_unsupported_stmt`（提示步骤须包进 `effect { ... }`），只有真正缺 `}` 才报 `text_unbalanced`；不自动补 `}`。
+- **canonical 仍是 `ygo-flow/1` JSON**：文本只是书写/展示层；引擎消费编译产物，旧 JSON 输入仍可读取。字段语义与错误码见 [docs/flow-text-3.0.md](docs/flow-text-3.0.md)。
+
+### 2. 默认决策链：flow 显式 > 经验脚本 > 机械默认
+
+flow 内的机械默认点（`select_place`、己方 `select_chain` 窗口、强制单 offer 自动）按以下优先级回答：
+
+1. **flow 显式步骤 / `auto` / `response` / `phase_policy`**（显式写错不静默回退，仍带行号报错/replan）；
+2. **经验脚本默认**：活跃 revision 中 prompt 相关、可执行、置信度 ≥ 0.6 的脚本按置信度降序候选（默认最多 3 个）；把候选 choice 代入当前剩余 flow，从当前真实快照跑**同一个 OCGCORE dryrun**，第一个使整条 flow 通过（完成/交棒对手、无错误、无未结算行动）的脚本接管（`source=exp_default`）；
+3. **机械默认**（`source=flow_auto`，`flow_default_source=mechanic`）：`select_place` 首个合法位置；己方 `select_chain` 非 forced 则 pass、有 forced 取首个 forced。
+
+**编译器就是仲裁者，且推演与运行期同源**：compile/dryrun 与运行期共用同一候选源（`default_chain.py`）和同一 dryrun override 契约（TS `options.default_overrides` / `track_defaults` / `default_events`）；compile 一次抓快照、按 default 事件顺序解析、已解析 override 作前缀复用；预算默认 4 事件 / 6 次试推演 / 8 秒，候选排序缓存 256、运行期决策缓存 16。经验脚本只在复盘 P6 修改，一局内版本恒定。
+
+### 3. 真实 OCGCore 推演：`compile` = 证明
+
+L2 sidecar 接收真实对局中局快照（完整 WASM 线性内存；srvpro2 的带 token 只读快照通道），在新的 OCGCore 实例中恢复后逐步执行 flow。**有真实快照时，`compile` 不是静态建议，而是证明门槛**：
+
+- 结果带 `simulation.level`（`core` = 真实引擎 / `degraded` = 引擎不可用 / `static` = 未跑）、`card_effects`、`card_effects_verified`、`engine_ok`、快照来源；`static`/`degraded` 一律视为“卡效未验证”，不得当作通过。
+- **逐行动最小结算**：每个 `activate` 必须推进到效果结算完成；每个 `summon`/`spsummon` 必须推进到召唤成功时点的全部触发效果 + 对方响应链 + 连锁清空。行动停在结算提示且未引入未知 → `resolution_incomplete`（带行动 1-based 行号与中文原因）；引入未知后才允许 `return unknown` 截断（`pending_resolution`/`continuation_required`）。
+- **乐观未知**：dryrun 默认开启 `optimistic_unknown`（未知三态条件按 true、`announce` 卡按对方卡组包含注入），但 `assumptions[]` 只放真正被后续 flow 依赖的乐观假设；确定性/信息性内容进 `notes[]`。运行期仍用安全三态，真实结算为准。
+- **同源**：compile/dryrun 纳入了运行期有效的 session/flow 级 `response_plan` / `phase_plan`、obs 的 `chain_owners` 守卫等；flow 的默认点由同一默认决策链回答（不再有 deck auto 注入——flow 只由 Agent 显式提交或经验脚本 `flow_install` 安装）。
+- **flow-only decisions**：凡进 LLM 的决策都用 flow 表达（含对方回合 `opponent_response`）；显式 `chain`/`chain_pass` 在运行期与 dryrun 的所有我方 `select_chain` 窗口生效（含对方回合）；pass 下沉到确定性层。
+
+### 4. 卡牌行为契约库（172 卡）
+
+私有主仓的卡牌契约模块（**不在本仓库**）给出每张卡“有哪些可选时点/内容、cost 要不要写/选、effect 里会问哪些 select、候选是什么”：`contracts/<id>.json` + `index.json` + `calibration/<Deck>.json`，schema `ygo-card-contract/1`。来源是 **Lua 静态提取** + **真实推演校准**（抽取/校准脚本在私有主仓，用本地真实 dryrun sidecar + 真实快照）；当前覆盖六套卡组 main+extra 并集 **172 张**（SkyStriker 2026 的 33 张：校准 verified 12 / corrected 1 / static_only 20）。
+
+三层注入：① `flow_tool card_info` 按需查；② phase_plan / 中断重规划 / 续写 authoring 提示自动附当前卡组核心卡摘要（预算默认 2600 tokens）；③ `prompt_mismatch` / `step_no_legal_mapping` / `resolution_incomplete` / `unsupported_prompt` 反馈追加 `card_attribution` 归因。**契约是辅助不是权威**：真实 OCGCORE 仍是事实层；归因只追加文本，不改判定。详见 [docs/card-contracts.md](docs/card-contracts.md)。
+
+### 5. flow 自进化愿景（RFC，未实现）
+
+2027-01-01 的 RFC 把“中断”视为 flow 长出新分支的契机：把对手实际打出的连锁写回原计划的对应位置（`opp`），把资源变化写成分支（`if`），把进化稿在 P6 复盘时沉淀进 flow 库，下次显式选用。**这只是愿景 RFC / 待观察验证，不是实现承诺、不是语法规范，也不是部署计划**；当前落地节奏是“先观察，不急着实现”。详见 YgoPlayer 主仓的自进化 RFC 文档（不在本仓库）。
+
+## 本仓库代码现状（2027-01-01 同步）
+
+当前 `ygo_flow/` 已从私有 YgoPlayer 主干同步 2027-01-01 的 DSL/编译器实现；主仓仍是唯一开发源，本仓库随 main 高频更新。
+
+| 路径 | 内容 |
+| --- | --- |
+| `ygo_flow/flow.py` | canonical `ygo-flow/1` 校验器、三态解释器（`peek`/`advance`/`try_execute`）、`execute_step`/`execute_auto`、`derive_entry_choice`、`assert`、`place`/`chain`/`phase`、`select_unselect_card` 的 `select_card` 一次性映射。 |
+| `ygo_flow/flow_text.py` | `ygo-flow-text/3.0` 裸正文解析/序列化/行号映射/嵌套 resume/动态 entry。 |
+| `ygo_flow/flow_compile.py`、`flow_locate.py` | 编译流水线（文本→canonical、resume/entry、引擎校验合并）与 1-based 源码定位。 |
+| `ygo_flow/flow_check.py` | `analyze_flow`：保守的静态语义“编译器”，报告阶段/区域/资源/结算完整性错误与警告。 |
+| `ygo_flow/flow_work.py`、`flow_library.py`、`flow_review.py` | flow 沙箱工作文件、持久库与复盘辅助。 |
+| `ygo_flow/core_dryrun.py` | 可选的 `ygo-flow-dryrun` sidecar HTTP 客户端（标准库 urllib；不可用时降级到静态检查）。 |
+| `ygo_flow/policy.py`、`playbook.py` | flow 条件求值/响应计划辅助（`_ctx`/`_cond`/`offer_name`）与通用配置加载。 |
+| `skills/ygo-flow-dsl/` | 现行 3.0 文本 DSL 书写主册 + 六册 references（语法权威）。`skills/ygo-flow-authoring.md` 保留方法论/历史，顶部有指针。 |
+| `examples/` | 2026-12-27 的示例 flow 与卡号表（作为历史示例保留）。 |
+| `tests/` | 合成卡库的纯单测（不需要真实 `cards.cdb`）。真实快照/引擎测试在主仓与 dryrun 仓库。 |
+| `docs/` | 设计文档、3.0 规范摘要、历史 JSON 参考与性能数据（均不含真实卡数据）。 |
+
+### 快速开始
+
+需要 Python 3.9+，无第三方依赖：
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+```python
+import json
+from ygo_flow import flow, flow_check
+
+with open("examples/flows/Artmage2026.json", encoding="utf-8") as f:
+    doc = json.load(f)
+
+flow.validate_flow(doc)          # 结构检查；不需要卡数据
+
+# 卡数据由使用者提供：
+db = flow.CardDB("/path/to/your/cards.cdb")
+ids = {int(x) for x in open("examples/decks/AI_Artmage2026.ydk", encoding="utf-8")
+       if x.strip().isdigit()}
+flow.validate_flow(doc, deck=doc["deck"], card_db=db, deck_ids=ids)
+result = flow_check.analyze_flow(doc, observation, card_db=db)
+# result == {"ok": bool, "errors": [...], "warnings": [...]}
+```
+
+`observation` 是 JSON 对象：玩家 LP / 手牌 / 怪兽区 / 魔陷区 / 墓地，对手计数与连锁等，形状见 `tests/fixture_db.py::make_obs`。示例 flow 的卡名跟随中文卡库；请自行适配你的 `cards.cdb`。**本仓库不提供任何卡数据、脚本或禁限表。**
+
+### 静态检查能证明什么、不能证明什么
+
+`flow.validate_flow` 检查 schema、卡组名、卡号、步骤嵌套（深度 8）、原始步骤总数（120）与循环上限（20）；有卡库时还检查引用的卡在卡组内、卡类型符合操作（如 `summon` 需要可通常召唤的怪兽，而非融合/连接）。未知字段与拼写错误是错误。
+
+`flow_check.analyze_flow` 从当前 observation 出发走声明的结构：主怪兽区/魔陷区容量、解放需求、阶段/prompt 顺序、“`end` 之后还有步骤”等资源推理。错误带 **1-based 先序原语步骤号**与 JSON 路径（如 `step: 4`、`path: "steps[3]"`）。警告永远不会拒绝 flow。
+
+它故意保守，**不读卡效文本**：`activate` 之后的资源算术成为假设（警告 `effect_not_modeled`）；任何依赖抽卡、检索、对手响应或未建模文本的东西都是警告而非错误。目标合法性、当前 cost/限制、卡效结算与手牌可用性只由真实引擎在运行时裁决；映射不上就中断。
+
+### 历史运行时模型（2026-12-27；保留作背景）
+
+`flow.new_state(doc)` 创建解释器栈；`flow.peek(state, obs)` 解析 `if` / `while` / `repeat` 并返回下一个原语；真实决策点调用 `flow.try_execute(state, prompt, params, offers, obs)`，返回 `{"kind": "done"}`、`{"kind": "step", "choice": [...]}`、`{"kind": "auto", ...}` 或 `{"kind": "interrupt", "reason": ...}`。**这份旧代码**中 `optional` 步骤无合法映射会被跳过，没有 `select_chain` / `opp` / `phase` / `resume` / `assert` 原语；2027-01-01 设计已删除 `optional` 跳过通道、支持显式 `chain`/`chain_pass`，并拒绝没有已承诺动作的单步/纯提示 flow。控制器不在本仓库。
+
+## 为什么做这个 DSL：实测瓶颈
+
+LLM 并不把大部分时间花在“下一步做什么”的战略上，而是花在计划本可回答的封闭问题上。在参考控制器 2026-12-27 高推理样本（coach-loop round-04，四个进行中的 session 的前 85 次 LLM 决策）里：**81/85 次 LLM 调用（95.3%）和 97.4% 的 LLM 墙钟时间（1,841.0 s 中 1,792.5 s）** 花在 `select_chain`、`select_card`、`select_option`、`select_effect_yn`、`select_position` 五类封闭 prompt 上；真正开放的 `select_idle`（“下一步做什么”）只有 4 次（4.7% 的调用、2.6% 的耗时）。
+
+| prompt | 问什么 | LLM 调用 | 占比 | LLM 耗时 | 占比 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `select_chain` | 加哪条连锁（或 pass）？ | 55 | 64.7% | 1,273.3 s | 69.2% |
+| `select_card` | 选哪张/哪些卡？ | 19 | 22.4% | 294.7 s | 16.0% |
+| `select_option` | 选第几个选项？ | 2 | 2.4% | 104.3 s | 5.7% |
+| `select_effect_yn` | 是否发动？ | 3 | 3.5% | 90.7 s | 4.9% |
+| `select_position` | 选什么表示形式？ | 2 | 2.4% | 29.5 s | 1.6% |
+| **机械小计** | 以上合计 | **81** | **95.3%** | **1,792.5 s** | **97.4%** |
+| `select_idle` | 下一步做什么？（开放） | 4 | 4.7% | 48.5 s | 2.6% |
+| **合计** | | **85** | 100% | **1,841.0 s** | 100% |
+
+若这 81 次机械决策全部由经过校验的 flow 回答（零编译/匹配延迟、零回退），同一样本将从 85 次 / 1,841.0 s 投影到 4 次 / 48.5 s（−95.3% / −97.4%，约 38×）。**这是从实测拆分推出的算术上界，不是实测结果。**
+
+**初步前后对比**：在参考控制器加入 `select_chain` 的 flow 回答后（0.7.9-coach-rc → 0.7.10-rc，同计划、四路并行、前 90 个决策事件）：LLM 调用 62 → 45（−27.4%），LLM 耗时 1,304.0 → 557.6 s（−57.2%），completion tokens 146,314 → 65,297（−55.4%）。这只是一波进行中的 session、没有完赛、没有胜率结论；其中只有 2 次 `select_chain` 由 flow 直接回答，大部分降幅来自 `auto` 覆盖的动作链 prompt。方法、局限与完整数据见 [docs/performance.md](docs/performance.md) 与 [docs/performance-data.json](docs/performance-data.json)。
+
+## 诚实状态
+
+这是基础设施 + 一个**负结果**，不是强力的游戏王玩家。抽取时的真机评估中，运行这套 DSL 的 YgoPlayer agent **0 胜 4 负**（每局 LP 0:8000）；之后的教练循环轮次（同时改了控制器与知识，不在本仓库）5 胜 31 负、0 胜 28 负。我们不对棋力作任何宣称。
+
+我们认为可复用的是流程本身：验证器在环——便宜的静态检查拦截 LLM 写的计划，计划以数据而不是逐决策序列表达，每种失败都降级为警告/交回 LLM，而不是卡死对局。那次评估里 flow 启动 12 次、完成 9 次、中断 3 次；5/5 次续写机会被采用；一次被拒的 replan 在校验反馈后修正成功。
+
+本仓库当前包含已同步的 **L1 DSL 层**（3.0 文本解析、canonical 校验/执行、静态检查、编译器/行号、flow 沙箱/库/复盘辅助、条件/响应计划辅助、skills、合成卡库单测）。它不包含决斗引擎、LLM 客户端/控制器或快照 dryrun sidecar；真实引擎推演在独立仓库 `ygo-flow-dryrun`（AGPL-3.0-or-later）。
+
+## 已知限制
+
+- 项目处于高频开发期：main 直推、无版本化发布、无 tag；没有稳定性保证，API / DSL 可能随时变化。
+- 性能证据来自私有 YgoPlayer 参考控制器及其事件日志，不能在本仓库复现；早期测量来自旧版 JSON 骨架（69b614e），不代表当前 3.0 DSL 的性能。
+- 前后对比是初步的：一波进行中的四个 session、前 90 个决策事件，没有完赛与胜率；95.3%/97.4% 是 85 次 LLM 决策的样本，不是整轮或受控估计；也没有把测量到的变化与棋力变化挂钩。
+- 本仓库测试是纯 DSL/检查器/合成卡库单测；控制器级集成与真实快照测试留在私有主仓和 dryrun 仓库。
+- prompt skills 是中文且未翻译；它们是 prompt 资产，不是库代码。
+- 五套示例 flow 与卡组是具体策略资产；是否适合你的用途请自行判断/替换。
+- 运行时从不执行任意代码，但也不能证明效果一定会结算；真实引擎 offer 才是事实。
+- 本仓库不做卡效模拟/对手模型；真实引擎推演由 ygo-flow-dryrun 提供。
+
+## 当前发布范围（未公开部分）
+
+- **已同步**：`ygo_flow/` 的 DSL 文本层、canonical 校验/执行器、编译器/行号/静态检查、flow work/library/review、dryrun HTTP 客户端、条件/响应计划辅助；`skills/ygo-flow-dsl` 与 `skills/ygo-flow-authoring`；合成卡库单测。
+- **不在本仓库（私有 L3 / 数据）**：`default_chain.py`、`manager.py`、`pilot.py`、经验脚本运行/复盘（P6）、卡牌契约库生成数据（含卡文/卡名/效果文本，不能原样公开）、真实 `cards.cdb`/Lua、训练与成本统计数据。真实快照/引擎测试在主仓与 `ygo-flow-dryrun`；公开包测试使用合成卡库（`tests/fixture_db.py`）。
+- **待持续同步**：更完整的公开单测、示例 flow 的 3.0 版本、文档与代码的细节对齐。仓库处于高频开发期，欢迎以 main 最新代码为准。
+
+> 许可提醒：卡牌契约数据（卡文、效果文本、卡名/卡号/脚本片段）来自 Konami/ProjectIgnis 素材，受版权与上游许可约束；本仓库不包含这些数据，如需卡牌契约请使用自备 `cards.cdb`/Lua 在本地生成。
+
+## 许可与归属
+
+MIT —— 见 [LICENSE](LICENSE)。Python、Markdown 等适合注释的格式带 `SPDX-License-Identifier: MIT` 头；JSON 与 YDK 数据文件由根 LICENSE 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 的出处说明覆盖。本仓库不捆绑第三方代码（示例中出现的 WindBot/koishipro-core/ProjectIgnis 仅为参考/互操作对象，不随包分发）。
+
+完整设计规范见 [docs/flow-text-3.0.md](docs/flow-text-3.0.md) 与 [docs/design-20270101.md](docs/design-20270101.md)；当前代码的字段级契约见 [docs/dsl.md](docs/dsl.md)。

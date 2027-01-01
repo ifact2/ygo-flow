@@ -1,0 +1,121 @@
+{
+  "schema": "ygo-agent-skills/1",
+  "meta_file": "ygo-flow-meta.md",
+  "skills": [
+    {
+      "id": "ygo-flow-authoring",
+      "file": "ygo-flow-authoring.md",
+      "name": "ygo-flow/1 编写与续写",
+      "description": "方法论/复盘生命周期/历史；语法细节与样例以 ygo-flow-dsl 为准（本册改为按需 load_skill）",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [
+        "flow",
+        "ygo-flow",
+        "流程",
+        "续写",
+        "重规划",
+        "计划"
+      ],
+      "load_when": []
+    },
+    {
+      "id": "ygo-flow-dsl",
+      "file": "ygo-flow-dsl/SKILL.md",
+      "name": "flow 3.0 文本 DSL 书写（主册）",
+      "description": "3.0 核心心智模型/最高频写法/Top 错误/分册索引；flow_authoring 时自动注入。细节按需 load_skill 各分册",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [
+        "flow",
+        "ygo-flow",
+        "DSL",
+        "flow_tool",
+        "card_id"
+      ],
+      "load_when": [
+        "flow_authoring"
+      ]
+    },
+    {
+      "id": "ygo-flow-dsl-syntax",
+      "file": "ygo-flow-dsl/references/syntax-core.md",
+      "name": "flow DSL 分册：完整语法与错误码",
+      "description": "ygo-flow-dsl 分册：词法/全部 op 与字段/auto/断言/错误码表；不熟语法或报 text_*/unknown_op 时 load_skill",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [],
+      "load_when": []
+    },
+    {
+      "id": "ygo-flow-dsl-actions",
+      "file": "ygo-flow-dsl/references/actions-and-chains.md",
+      "name": "flow DSL 分册：动作、连锁与对手响应",
+      "description": "ygo-flow-dsl 分册：动作块/follow/结算完成/chain/连锁顺序/opp 与 scope/战斗；写 combo 或响应时 load_skill",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [],
+      "load_when": []
+    },
+    {
+      "id": "ygo-flow-dsl-control",
+      "file": "ygo-flow-dsl/references/control-flow.md",
+      "name": "flow DSL 分册：控制流与 phase 锚定",
+      "description": "ygo-flow-dsl 分册：if/while/branch/when/环境变量/return unknown/assert/phase；要分支或锚阶段时 load_skill",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [],
+      "load_when": []
+    },
+    {
+      "id": "ygo-flow-dsl-resume",
+      "file": "ygo-flow-dsl/references/resume-and-entry.md",
+      "name": "flow DSL 分册：resume 与动态 entry",
+      "description": "ygo-flow-dsl 分册：裸 resume 原位续写/动态 entry 定位器/骨架/冲突矩阵；续写模板时 load_skill",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [],
+      "load_when": []
+    },
+    {
+      "id": "ygo-flow-dsl-assets",
+      "file": "ygo-flow-dsl/references/asset-reuse.md",
+      "name": "flow DSL 分册：库 flow 资产复用",
+      "description": "ygo-flow-dsl 分册：library_list/read/diff、直接 ref、from_library 副本、三句分工；复用时 load_skill",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [],
+      "load_when": []
+    },
+    {
+      "id": "ygo-flow-dsl-troubleshooting",
+      "file": "ygo-flow-dsl/references/troubleshooting.md",
+      "name": "flow DSL 分册：真实排错案例",
+      "description": "ygo-flow-dsl 分册：r9-r11 真实错误（原始输出→根因→可编译修正）；compile/dryrun 报错不知怎么改时 load_skill",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [],
+      "load_when": []
+    },
+    {
+      "id": "ygo-rules-reasoning",
+      "file": "ygo-rules-reasoning.md",
+      "name": "规则推演要点",
+      "description": "连锁结算顺序、咒文速度、时点/错过时点、常见手坑、战阶/主要阶段流程",
+      "kind": "general",
+      "mode": "manual",
+      "keywords": [
+        "规则",
+        "连锁",
+        "时点",
+        "咒文速度",
+        "手坑",
+        "错过时点"
+      ],
+      "load_when": [
+        "flow_authoring",
+        "rule_reasoning"
+      ]
+    }
+  ]
+}

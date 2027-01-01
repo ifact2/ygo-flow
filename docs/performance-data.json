@@ -1,0 +1,331 @@
+{
+  "schema": "ygo-flow-performance-evidence/1",
+  "as_of": "2026-12-27T23:32:00+08:00",
+  "scope": "Private YgoPlayer reference controller and coach-loop event logs. This Phase 0 ygo-flow package contains neither the controller, the duel engine nor the raw logs.",
+  "units": {
+    "elapsed_ms": "sum of the elapsed_ms field on source==llm decision events",
+    "completion_tokens": "sum of usage.completion_tokens on source==llm decision events",
+    "shares": "fraction of the S1 total; rounded to 4 decimal places"
+  },
+  "definitions": {
+    "decision_event": "one JSON line with type=='decision'",
+    "llm_call": "decision event with source=='llm'",
+    "mechanical_prompts": [
+      "select_chain",
+      "select_card",
+      "select_effect_yn",
+      "select_option",
+      "select_position"
+    ],
+    "open_ended_prompt": "select_idle"
+  },
+  "s1_round04_llm85": {
+    "selection": "Four round-04 sessions started 2026-12-27 23:07:28-23:07:29 +08:00; all decision events sorted by (ts, session, line order); filter source=='llm'; first 85. 85th ts 23:15:59 +08:00.",
+    "sessions": 4,
+    "build": "0.7.9-coach-rc",
+    "reasoning_effort": "high",
+    "matchup": "SkyStriker2026 vs ChainBurn",
+    "total": {
+      "llm_calls": 85,
+      "elapsed_ms": 1840998,
+      "completion_tokens": 211465,
+      "prompt_tokens": 1630834
+    },
+    "mechanical": {
+      "prompt_group": "mechanical",
+      "llm_calls": 81,
+      "elapsed_ms": 1792500,
+      "completion_tokens": 205793,
+      "call_share": 0.9529,
+      "elapsed_share": 0.9737,
+      "completion_share": 0.9732
+    },
+    "open_ended": {
+      "prompt": "select_idle",
+      "llm_calls": 4,
+      "elapsed_ms": 48498,
+      "completion_tokens": 5672,
+      "call_share": 0.0471,
+      "elapsed_share": 0.0263,
+      "completion_share": 0.0268
+    },
+    "action_chain": {
+      "prompts": [
+        "select_card",
+        "select_effect_yn",
+        "select_option",
+        "select_position"
+      ],
+      "llm_calls": 26,
+      "call_share": 0.3059,
+      "elapsed_ms": 519218,
+      "elapsed_share": 0.282,
+      "completion_tokens": 59241,
+      "completion_share": 0.2801
+    },
+    "by_prompt": [
+      {
+        "prompt": "select_chain",
+        "group": "mechanical",
+        "llm_calls": 55,
+        "elapsed_ms": 1273282,
+        "completion_tokens": 146552,
+        "call_share": 0.6471,
+        "elapsed_share": 0.6916,
+        "completion_share": 0.693
+      },
+      {
+        "prompt": "select_card",
+        "group": "mechanical",
+        "llm_calls": 19,
+        "elapsed_ms": 294748,
+        "completion_tokens": 35093,
+        "call_share": 0.2235,
+        "elapsed_share": 0.1601,
+        "completion_share": 0.166
+      },
+      {
+        "prompt": "select_option",
+        "group": "mechanical",
+        "llm_calls": 2,
+        "elapsed_ms": 104257,
+        "completion_tokens": 10996,
+        "call_share": 0.0235,
+        "elapsed_share": 0.0566,
+        "completion_share": 0.052
+      },
+      {
+        "prompt": "select_effect_yn",
+        "group": "mechanical",
+        "llm_calls": 3,
+        "elapsed_ms": 90726,
+        "completion_tokens": 9987,
+        "call_share": 0.0353,
+        "elapsed_share": 0.0493,
+        "completion_share": 0.0472
+      },
+      {
+        "prompt": "select_position",
+        "group": "mechanical",
+        "llm_calls": 2,
+        "elapsed_ms": 29487,
+        "completion_tokens": 3165,
+        "call_share": 0.0235,
+        "elapsed_share": 0.016,
+        "completion_share": 0.015
+      },
+      {
+        "prompt": "select_idle",
+        "group": "open_ended",
+        "llm_calls": 4,
+        "elapsed_ms": 48498,
+        "completion_tokens": 5672,
+        "call_share": 0.0471,
+        "elapsed_share": 0.0263,
+        "completion_share": 0.0268
+      }
+    ]
+  },
+  "projection": {
+    "label": "arithmetic upper bound, NOT measured",
+    "assumption": "all 81 mechanical LLM decisions in S1 are answered by validated flows; no added latency; no flow failure/fallback; the 4 select_idle calls remain LLM decisions.",
+    "llm_calls": {
+      "measured": 85,
+      "projected": 4,
+      "change_pct": -95.3,
+      "factor_fewer": 21.25
+    },
+    "elapsed_s": {
+      "measured": 1841,
+      "projected": 48.5,
+      "change_pct": -97.4,
+      "factor_less": 37.96
+    },
+    "completion_tokens": {
+      "measured": 211465,
+      "projected": 5672,
+      "change_pct": -97.3
+    }
+  },
+  "first90_before_after": {
+    "label": "preliminary, in-flight, one four-session wave; no finished games; no win-rate claim",
+    "match": "first 90 decision events (all sources) by chronological order in each run; same plan04; 4 parallel sessions; SkyStriker2026 vs ChainBurn; reasoning high",
+    "before": {
+      "build": "0.7.9-coach-rc",
+      "started": "2026-12-27T23:07:28+08:00",
+      "first_ts": "2026-12-27T23:07:31+08:00",
+      "last_ts": "2026-12-27T23:13:33+08:00",
+      "decisions": 90,
+      "llm_calls": 62,
+      "llm_elapsed_ms": 1303983,
+      "completion_tokens": 146314,
+      "flow": 16,
+      "flow_auto": 12,
+      "select_chain_by_flow": 0,
+      "select_chain_by_llm": 42,
+      "flow_auto_select_card": 10,
+      "flow_auto_select_effect_yn": 2,
+      "llm_select_card": 14,
+      "llm_select_effect_yn": 3,
+      "llm_select_option": 2,
+      "llm_select_idle": 1
+    },
+    "after": {
+      "build": "0.7.10-rc",
+      "started": "2026-12-27T23:24:32+08:00",
+      "first_ts": "2026-12-27T23:24:34+08:00",
+      "last_ts": "2026-12-27T23:27:20+08:00",
+      "decisions": 90,
+      "llm_calls": 45,
+      "llm_elapsed_ms": 557643,
+      "completion_tokens": 65297,
+      "flow": 15,
+      "flow_auto": 30,
+      "select_chain_by_flow": 2,
+      "select_chain_by_llm": 41,
+      "flow_auto_select_card": 24,
+      "flow_auto_select_effect_yn": 6,
+      "llm_select_card": 2,
+      "llm_select_effect_yn": 0,
+      "llm_select_option": 1,
+      "llm_select_idle": 1
+    },
+    "change_pct": {
+      "llm_calls": -27.4,
+      "llm_elapsed": -57.2,
+      "completion_tokens": -55.4
+    },
+    "wave_first_to_90th_decision_s": {
+      "before": 362,
+      "after": 166,
+      "change_pct": -54.1,
+      "factor_faster": 2.18
+    },
+    "mean_llm_s_per_observed_session_turn_cell": {
+      "before": 217.3,
+      "after": 111.5,
+      "note": "six vs five cells; descriptive only, cells are not paired"
+    }
+  },
+  "round_summaries": [
+    {
+      "round": "round-02",
+      "build": "0.7.3.4-strategy",
+      "games": 36,
+      "wins": 5,
+      "win_rate": 0.1389,
+      "decisions": 2771,
+      "llm": 2016,
+      "flow": 365,
+      "flow_auto": 348,
+      "flow_share_non_llm": 0.2573,
+      "flow_starts": 126,
+      "flow_completed": 115,
+      "flow_interrupts": 23,
+      "flow_continue_offers": 92,
+      "flow_continue_applied": 43,
+      "elapsed_s": 3355.2,
+      "turns": 228,
+      "sec_per_game": 93.2,
+      "sec_per_turn": 14.72,
+      "llm_per_game": 56
+    },
+    {
+      "round": "round-03",
+      "build": "0.7.5-coach-rc",
+      "games": 28,
+      "wins": 0,
+      "win_rate": 0,
+      "decisions": 2349,
+      "llm": 1803,
+      "flow": 255,
+      "flow_auto": 291,
+      "flow_share_non_llm": 0.2324,
+      "flow_starts": 75,
+      "flow_completed": 73,
+      "flow_interrupts": 0,
+      "flow_continue_offers": 57,
+      "flow_continue_applied": 0,
+      "elapsed_s": 3139.9,
+      "turns": 170,
+      "sec_per_game": 112.14,
+      "sec_per_turn": 18.47,
+      "llm_per_game": 64.4,
+      "note": "early stop"
+    },
+    {
+      "round": "ab-0736-chainburn",
+      "build": "0.7.6-coach-rc",
+      "games": 5,
+      "wins": 1,
+      "win_rate": 0.2,
+      "decisions": 506,
+      "llm": 399,
+      "flow": 56,
+      "flow_auto": 51,
+      "flow_share_non_llm": 0.2115,
+      "flow_starts": 17,
+      "flow_completed": 14,
+      "flow_interrupts": 0,
+      "flow_continue_offers": 13,
+      "flow_continue_applied": 3,
+      "elapsed_s": 717.1,
+      "turns": 30,
+      "sec_per_game": 143.42,
+      "sec_per_turn": 23.9,
+      "llm_per_game": 79.8,
+      "note": "ChainBurn only"
+    },
+    {
+      "round": "round-04 (partial, 4 sessions)",
+      "build": "0.7.9-coach-rc",
+      "games": null,
+      "decisions": 206,
+      "llm": 157,
+      "flow": 28,
+      "flow_auto": 21,
+      "flow_share_non_llm": 0.2379,
+      "no_result": true,
+      "note": "stopped and restarted as round-05"
+    }
+  ],
+  "sensitivity": {
+    "round04_all": {
+      "decisions": 206,
+      "llm_decisions": 157,
+      "mechanical_calls": 149,
+      "mechanical_call_share": 0.949,
+      "mechanical_elapsed_ms": 3163650,
+      "total_elapsed_ms": 3526750,
+      "mechanical_elapsed_share": 0.897,
+      "mechanical_completion_tokens": 374655,
+      "total_completion_tokens": 420090,
+      "mechanical_completion_share": 0.8918
+    },
+    "max_reasoning_capture_from_report_section15": {
+      "sessions": 8,
+      "llm_decisions": 64,
+      "select_chain_calls": 51,
+      "select_chain_call_share": 0.7969,
+      "select_chain_elapsed_s": 2868.5,
+      "total_elapsed_s": 3684,
+      "select_chain_elapsed_share": 0.7786,
+      "completion_tokens": 372739,
+      "mean_s_per_call": 56.2,
+      "note": "from the coach-loop report, not re-derived here"
+    }
+  },
+  "corrections": {
+    "superseded": "The internal coach-loop report section 17 quoted 79.5% of calls and 97.8% of elapsed time as mechanical. Those aggregates do not reproduce from the same 85-decision slice.",
+    "recomputed": "81/85 = 95.3% of calls; 1792500/1840998 = 97.4% of elapsed_ms; 205793/211465 = 97.3% of completion tokens. select_chain time share = 1273282/1840998 = 69.2% (report: 69.6%). Per-prompt raw counts and elapsed sums match the report; only its summary percentages were slips."
+  },
+  "round05_status": {
+    "status": "aborted (user approved)",
+    "ended": "2026-12-27T23:27:50+08:00",
+    "sessions": 4,
+    "llm_calls": 50,
+    "games_completed": 0,
+    "source": "private coach-loop round-05 record (not included)",
+    "note": "The 90-decision prefix used in first90_before_after ends at 23:27:20, before this abort."
+  }
+}
