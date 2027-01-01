@@ -10,3 +10,6 @@ dist/
 build/
 .DS_Store
 Thumbs.db
+
+# Generated card contracts (derived from user-supplied card data; never commit)
+/card_contracts/
