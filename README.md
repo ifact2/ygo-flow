@@ -68,20 +68,20 @@ flow 文件是一段**裸语句序列**，直接写 `activate` / `summon` / `cha
 - **控制流与环境**：`if` / `else` / `while` / `branch` / 步骤级 `when`；只读环境共 33 个键（文本层合并成 26 个变量写法，数值用比较符），只支持 `and`，不支持 `or`、算术或用户变量。运行期未知按 false（安全侧）；步骤 `when` 不成立是**中断**，不是跳过。
 - **`assert` 检查点**：在上一动作结算、回到自由决策点后，用真实 dryrun/运行期状态证伪模型预期（数值、卡区、`all/any/not` 组合）；失败 `assert_failed` → 带行号打回或运行期 replan。
 - **参数省略族**：**省略 = 按引擎唯一合法值 / 经验默认 / 机械默认；写了 = 显式断言（写错带 1-based 行号报错）**。`select_card` 的 `count` 在引擎固定数量时可省略，多选写 `count=min|max|N`；`select_option` 唯一选项或 `select_effect_yn/select_yesno` 只有 yes 时自动结算（`forced_unique`）；卡名不能省略。省略不绕过逐行动结算完整性。
-- **单卡糖（2027-01-01）**：凡卡片数组处，单张卡可省列表：`select_card 灰流丽` / `select_card 76072561` 等价于 `select_card [灰流丽]` / `[76072561]`；`names=卡名`、`auto` 的 `names=`、条件里的卡名数组（如 `you_hand_names_any 灰流丽`）同理。多卡或候选优先级仍必须写 `[...]`；带 `=`/空格/括号/`#` 的卡名仍需双引号。解析层展开为单元素数组，canonical 与序列化一律规范列表。
+- **单卡糖（2027-01-01）**：凡卡片数组处，单张卡可省列表：`select_card 灰流丽` / `select_card 76072561` 等价于 `select_card [灰流丽]` / `[76072561]`；`names=卡名`、条件里的卡名数组（如 `you_hand_names_any 灰流丽`）同理。多卡或候选优先级仍必须写 `[...]`；带 `=`/空格/括号/`#` 的卡名仍需双引号。解析层展开为单元素数组，canonical 与序列化一律规范列表。
 - **`select_unselect_card`**：不新增 op，由现有 `select_card [目标卡...] count=N` 合并回答——运行时按目标卡自动逐个 toggle（先取消多余已选、再选缺项），满足 min/max 后 `finish`；`count=0` 表示空选择（cancel 或 finish）；候选不足/条件不满足报 `step_no_legal_mapping`。`prompt_mismatch` 会先列规范步骤 op 再注明它回答的引擎 prompt（如 `select_card` 同时回答 `select_card`/`select_unselect_card`），不再把内部 prompt 别名当成可写的下一步。
-- **编译期宏 `spsummon`（2027-01-01）**：`spsummon <被特召卡> { place … chain <同一张卡> { effect { … } } }` 只写在产生特召的 `effect {}` 内，由 `flow_macro.py` 在 compile/dryrun/install 前按真实快照展开为现有原语；空块/`pass`=不发动登场诱发、`chain`=发动（意图压过 `auto.select_effect_yn`）。只有静态预览（`needs_engine=true`）不可提交/安装（`spsummon_unverified`）；旧式平铺写法会被 legacy gate 硬拒（`spsummon_legacy_flat_rejected`）。
+- **编译期宏 `spsummon`（2027-01-01）**：`spsummon <被特召卡> { place … chain <同一张卡> { effect { … } } }` 只写在产生特召的 `effect {}` 内，由 `flow_macro.py` 在 compile/dryrun/install 前按真实快照展开为现有原语；空块/`pass`=不发动登场诱发、`chain`=发动（意图优先于机械默认 yes）。只有静态预览（`needs_engine=true`）不可提交/安装（`spsummon_unverified`）；旧式平铺写法会被 legacy gate 硬拒（`spsummon_legacy_flat_rejected`）。
 - **choice 可省（flow-required 终稿）**：省略 `choice` 时从 flow 的可执行入口推导当前回答（普通首步 / phase 锚定内首步 / 动态 entry 展平后首条可执行步骤）；写了 `choice` 就必须与推导入口一致，否则 `choice_flow_mismatch` / `flow_entry_unmapped`（带行号）打回。非 flow 应急单步路径 `choice` 仍必填。
-- **行号错误**：语法/校验/引擎错误均带 1-based `line`/`column`/`snippet`/`reason`/`code`/`path`。例如 chain 块内写了不支持语句报 `chain_unsupported_stmt`（提示步骤须包进 `effect { ... }`），只有真正缺 `}` 才报 `text_unbalanced`；不自动补 `}`。结算提示步骤或 `return unknown` 不在结算作用域内报 `text_scope_violation`；`auto {}` 不在前导报 `text_auto_block_not_leading`；多卡裸写报 `text_bad_positional`（提示 `[..]`），坏条件名数组报 `text_bad_condition`。错误码速查见 [docs/flow-text-3.0.md](docs/flow-text-3.0.md)。
+- **行号错误**：语法/校验/引擎错误均带 1-based `line`/`column`/`snippet`/`reason`/`code`/`path`。例如 chain 块内写了不支持语句报 `chain_unsupported_stmt`（提示步骤须包进 `effect { ... }`），只有真正缺 `}` 才报 `text_unbalanced`；不自动补 `}`。结算提示步骤或 `return unknown` 不在结算作用域内报 `text_scope_violation`；任何位置写 `auto {}` 报 `text_auto_removed`；多卡裸写报 `text_bad_positional`（提示 `[..]`），坏条件名数组报 `text_bad_condition`。错误码速查见 [docs/flow-text-3.0.md](docs/flow-text-3.0.md)。
 - **canonical 仍是 `ygo-flow/1` JSON**：文本只是书写/展示层；引擎消费编译产物，旧 JSON 输入仍可读取。字段语义与错误码见 [docs/flow-text-3.0.md](docs/flow-text-3.0.md)。
 
 ### 2. 默认决策链：flow 显式 > 经验脚本 > 机械默认
 
 flow 内的机械默认点（`select_place`、己方 `select_chain` 窗口、强制单 offer 自动）按以下优先级回答：
 
-1. **flow 显式步骤 / `auto` / `response` / `phase_policy`**（显式写错不静默回退，仍带行号报错/replan）；
+1. **flow 显式步骤 / `response` / `phase_policy`**（显式写错不静默回退，仍带行号报错/replan）；
 2. **经验脚本默认**：活跃 revision 中 prompt 相关、可执行、置信度 ≥ 0.6 的脚本按置信度降序候选（默认最多 3 个）；把候选 choice 代入当前剩余 flow，从当前真实快照跑**同一个 OCGCORE dryrun**，第一个使整条 flow 通过（完成/交棒对手、无错误、无未结算行动）的脚本接管（`source=exp_default`）；
-3. **机械默认**（`source=flow_auto`，`flow_default_source=mechanic`）：`select_place` 首个合法位置；己方 `select_chain` 非 forced 则 pass、有 forced 取首个 forced。
+3. **机械默认**（`source=flow_auto`，`flow_default_source=mechanic`）：`select_card` count=min / `select_option` 0 / `select_position` face_up_attack / `select_place` 首个合法 / `select_effect_yn`、`select_yesno` 默认 yes；己方 `select_chain` 非 forced 则 pass、有 forced 取首个 forced。
 
 **编译器就是仲裁者，且推演与运行期同源**：compile/dryrun 与运行期共用同一候选源（`default_chain.py`）和同一 dryrun override 契约（TS `options.default_overrides` / `track_defaults` / `default_events`）；compile 一次抓快照、按 default 事件顺序解析、已解析 override 作前缀复用；预算默认 4 事件 / 6 次试推演 / 8 秒，候选排序缓存 256、运行期决策缓存 16。经验脚本只在复盘 P6 修改，一局内版本恒定。
 
@@ -141,7 +141,7 @@ end
 
 | 路径 | 内容 |
 | --- | --- |
-| `ygo_flow/flow.py` | canonical `ygo-flow/1` 校验器、三态解释器（`peek`/`advance`/`try_execute`）、`execute_step`/`execute_auto`、`derive_entry_choice`、`assert`、`place`/`chain`/`phase`、`select_unselect_card` 的 `select_card` 一次性映射。 |
+| `ygo_flow/flow.py` | canonical `ygo-flow/1` 校验器、三态解释器（`peek`/`advance`/`try_execute`）、`execute_step`/`mechanic_auto`、`derive_entry_choice`、`assert`、`place`/`chain`/`phase`、`select_unselect_card` 的 `select_card` 一次性映射。 |
 | `ygo_flow/flow_text.py` | `ygo-flow-text/3.0` 裸正文解析/序列化/行号映射/头注释 meta/`spsummon` 解析/动态 entry 拒绝（手写 `resume` 关闭）。 |
 | `ygo_flow/flow_compile.py`、`flow_macro.py`、`flow_locate.py` | 编译流水线（文本→canonical、动态 entry、旧平铺 gate、宏 resolver、引擎校验合并）、`spsummon` 编译期宏（静态预览/引擎引导展开）与 1-based 源码定位。 |
 | `ygo_flow/flow_check.py` | `analyze_flow`：保守的静态语义“编译器”，报告阶段/区域/资源/结算完整性错误与警告。 |
@@ -149,7 +149,7 @@ end
 | `ygo_flow/core_dryrun.py` | 可选的 `ygo-flow-dryrun` sidecar HTTP 客户端（标准库 urllib；不可用时降级到静态检查）。 |
 | `ygo_flow/policy.py`、`playbook.py` | flow 条件求值/响应计划辅助（`_ctx`/`_cond`/`offer_name`）与通用配置加载。 |
 | `skills/ygo-flow-dsl/`、`skills/ygo-asset-curation/` | 现行 3.0 文本 DSL 书写主册 + 六册 references（语法权威）；资产整理方法论（复盘专用，主册 + 4 分册：功能唯一/决策分明/先验证再持久化/补 meta）。`skills/ygo-flow-authoring.md` 保留方法论/历史，顶部有指针，末尾有 2027-01-01 增补节。 |
-| `examples/` | 2026-12-27 的示例 flow 与卡号表（历史示例）；`examples/text/live-twin-chain.flow` 为 3.0 文本教学示例（全部卡名，无 card_id；卡数据自备）。 |
+| `examples/` | `examples/flows/01–05` 为 3.0 文本教学示例（含 `spsummon` 宏、`opp chain` 作用域、`phase`、`end`）；`examples/text/live-twin-chain.flow` 为 README §6 同款 3.0 文本示例；`examples/decks/*.ydk` 仅为提取器 `--deck` 演示卡号表。卡数据自备。 |
 | `tools/card_contract_extractor/` | 卡牌契约静态提取器（BYO-scripts：自备 `cards.cdb`/Lua 本地生成）与说明；本仓库不含卡牌数据或生成契约。 |
 | `tests/` | 合成卡库的纯单测（不需要真实 `cards.cdb`；含宏/头注释 meta/动态 entry/`chain` yn 适配的新用例与提取器的合成 Lua/cdb fixture 测试）。真实快照/引擎测试在主仓与 dryrun 仓库。 |
 | `docs/` | 设计文档、提取器文档、3.0 规范摘要、历史 JSON 参考与性能数据（均不含真实卡数据）。 |
