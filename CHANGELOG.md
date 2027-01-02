@@ -2,6 +2,144 @@
 
 本仓库的变更记录。仓库处于**高频开发状态**：main 直推、无版本化发布、无稳定性保证；API/DSL 可能随时变化。
 
+## 2027-01-02 — 首页 README 精简重构：简述/示例/数据（更新历史迁入本文件）
+
+- 重写首页 README：**顶部强制声明横幅逐字保留**（高频开发警告、代码状态、宿主边界、非官方声明、English brief；与重构前 `HEAD:README.md` 字节级一致），横幅下方收束为 **简述 / 示例 / 数据** 三节，让读者 1 分钟内判断是否需要本仓库。
+- 移除与 `skills/ygo-flow-dsl/`、`docs/` 重复的长语法表/文法与设计速览：语法权威只留在 `skills/ygo-flow-dsl/`（主册 + 七册 references）；设计/规范/集成契约见 `docs/design-20270101.md`、`docs/flow-text-3.0.md`、`docs/subflows-and-control.md`、`docs/integration-contract.md`、`docs/card-contracts.md`、`docs/card-contract-extractor.md`；Live☆Twin 完整示例见 `examples/text/live-twin-chain.flow` 与 `examples/README.md`。README 只保留指向 skill 与 docs 的一行指针。
+- 移除「为什么做这个 DSL：实测瓶颈」性能节：其全部数据、方法与局限已在 `docs/performance.md` 与 `docs/performance-data.json`（2026-12-27 快照，as-of 注记不变），不重复归档。
+- **原 README 的更新历史/发行说明与带日期状态内容逐字迁入下方归档**（正文逐字，仅标题层级下调以适配本文件层次）；更新历史此后只在 CHANGELOG 记录。既有 CHANGELOG 条目及其 as-of 注记原样保留。
+- `docs/design-20270101.md` 的「设计哲学（见 README §0）」指针改为指向 `skills/ygo-flow-dsl/` 主册核心心智模型第 0 条（README 不再承载设计速览）。
+- 验证：顶部横幅与重构前 `HEAD:README.md` 字节级一致（Python 比较）；新增相对链接全部在仓库内存在；`python -X utf8 -m unittest discover -s tests -q` **149 OK**；`public_repo_check.py` ygo-flow 工作树 + 全历史 **0 命中**、README 声明块 OK。
+
+### 归档：自原 README 逐字迁入的带日期内容（2027-01-02）
+
+> 以下为本次重构从首页 README 移除的章节原文，逐字迁入（仅标题层级下调）供历史查阅；现行语法以 `skills/ygo-flow-dsl/` 为准，设计与契约以 `docs/` 为准。原 README「2027-01-02 设计速览」正文（设计哲学/意图声明/默认决策链/compile=证明/契约与提取器/RFC 愿景/Live☆Twin 示例）与「为什么做这个 DSL：实测瓶颈」未在此重复：前者见 `docs/design-20270101.md`、`docs/flow-text-3.0.md`、`docs/subflows-and-control.md`、`docs/card-contracts.md`、`docs/card-contract-extractor.md`、`skills/ygo-flow-dsl/` 与 `examples/text/live-twin-chain.flow`，后者见 `docs/performance.md` 与 `docs/performance-data.json`。
+
+#### 文档索引（2027-01-02）
+
+| 文档 | 内容 |
+| --- | --- |
+| [docs/design-20270101.md](docs/design-20270101.md) | 2027-01-01 总体设计与数据流（compile=证明、同源、默认链、生命周期、RFC 愿景） |
+| [docs/flow-text-3.0.md](docs/flow-text-3.0.md) | `ygo-flow-text/3.0` 文本 DSL 规范摘要（裸正文、头注释 meta、chain/opp/phase、`spsummon` 宏、动态 entry、省略族、错误码） |
+| [docs/subflows-and-control.md](docs/subflows-and-control.md) | 子 flow `def`/`call` 与控制流 `try`/`any`、宿主 resolver/probe 契约（2027-01-02） |
+| [docs/integration-contract.md](docs/integration-contract.md) | 集成契约：settings 属性、se 键、dryrun 快照协议、`default_candidates`、playbook/guards.json schema、错误降级 |
+| [docs/card-contracts.md](docs/card-contracts.md) | 卡牌行为契约（`ygo-card-contract/1` 结构、工具公开/数据不公开、校准不随附、数据边界） |
+| [docs/card-contract-extractor.md](docs/card-contract-extractor.md) | 卡牌契约静态提取器工具（BYO-scripts：自备 `cards.cdb`/Lua 本地生成；用法、输出 schema、限制与数据边界） |
+| [CHANGELOG.md](CHANGELOG.md) | 本仓库文档/骨架变更记录 |
+| [docs/dsl.md](docs/dsl.md) | **2026-12-27 历史** `ygo-flow/1` JSON 字段参考；现行 3.0 文本语义见 `docs/flow-text-3.0.md` 与 `skills/ygo-flow-dsl/` |
+| [docs/performance.md](docs/performance.md) + [docs/performance-data.json](docs/performance-data.json) | 2026-12-27 的 LLM 决策耗时实测与推导数据 |
+| [docs/skill-authoring.md](docs/skill-authoring.md) | 2026-12-27 的技能编写方法（测量 → 契约 → 校验循环） |
+| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 上游归属与许可说明 |
+
+#### 带日期的语法更新注记（原「2027-01-02 设计速览」前导）
+
+> **2027-01-02 语法更新（优先于下文旧示例）**：新增顶层 `def <name> { ... }` 子 flow（单一 phase 内，禁 `phase`/`end`）与 `call local:<name>` / `call lib:<deck>/<flow_id>/<def_name>`（引用不复制；会话级 def 注册表与库解析由宿主集成，公开 `compile_flow_text` 接受 `subflow_resolver`）；控制流 `try`（可选，不可行跳过）、`any`（备选挑第一个可行，全不可行才中断）、`try any` 组合由宿主注入的 `probe_fn` 用真实 dryrun 仲裁（`ygo_flow.flow_control` 提供纯逻辑与预算/降级，不内置引擎）；同卡多效果写 `chain 卡名 effect=N`（N=卡文序号①②③，编译器按契约 `effect_numbers` 映射引擎 desc；缺失/冲突/未映射→带 1-based 行号编译错误，需自备契约数据）；唯一/强制选择窗口的 select 步骤可省略，写了=断言（多 offer 绝不跳过）；动作步未写 `chain` 时结算期 `select_chain` 机械 pass，活跃 flow 未声明的可选诱发 `select_effect_yn` 由计划主动答 no（`auto=plan_effect_no`，`select_yesno` 默认 yes 不变）。
+>
+> **2027-01-01 语法更新（优先于下文旧示例）**：`phase X` 是瞬时转阶段声明，平级后续步骤才是该阶段行动；`phase X { ... }` 花括号只写转入前连锁（chain/chain_pass/opp chain）。`phase End` = 进入结束阶段，`end` = 回合真正结束；裸 `end` 自动展开为 `[phase End, end]`，`end { ... }` 不再接受。`auto {}` 已移除（`text_auto_removed`）：机械默认无条件硬编码（select_card count=min / select_option index=0 / select_position face_up_attack / select_place 首个合法 / yn 默认 yes）。`chain 卡名`、`opp chain 卡名` 可省略花括号（无块=只声明发动）；`spsummon_effect` 改名 `spsummon`（effect{} 内=效果特召宏；顶层=原语）。
+
+#### 本仓库代码现状（2027-01-02 同步）
+
+当前 `ygo_flow/` 已同步上游开发工作区（YgoPlayer，上层业务仓）2027-01-02 的 DSL/编译器实现；基础设施仓自包含，开发源与公开仓按映射同步，本仓库随 main 高频更新。
+
+| 路径 | 内容 |
+| --- | --- |
+| `ygo_flow/flow.py` | canonical `ygo-flow/1` 校验器、三态解释器（`peek`/`advance`/`try_execute`）、`execute_step`/`mechanic_auto`、`derive_entry_choice`、`assert`、`place`/`chain`/`phase`、`select_unselect_card` 的 `select_card` 一次性映射。 |
+| `ygo_flow/flow_text.py` | `ygo-flow-text/3.0` 裸正文解析/序列化/行号映射/头注释 meta/`spsummon` 解析/动态 entry 拒绝（手写 `resume` 关闭）。 |
+| `ygo_flow/flow_compile.py`、`flow_macro.py`、`flow_locate.py` | 编译流水线（文本→canonical、动态 entry 骨架校验、子 flow `expand_calls`、旧平铺 gate、宏 resolver、引擎校验合并）、`spsummon` 编译期宏（静态预览/引擎引导展开）与 1-based 源码定位。 |
+| `ygo_flow/flow_subflow.py`、`flow_control.py` | 子 flow `def`/`call` 引用展开（同文件 def + 宿主 `subflow_resolver` 的 local/lib 解析、环/深度/体量限制、provenance）与 `try`/`any` 探针编排（宿主注入 `probe_fn`；短路/全探/预算/降级/回退；纯 stdlib）。 |
+| `ygo_flow/flow_effect.py`、`card_contracts.py` | `effect=N` 卡文序号↔引擎 desc 解析/传输装饰（`effect_desc`/`effect_trigger`/`effect_descs`/`effect_unresolved`）与只读契约加载器（BYO 数据目录，`load_contract`/`find_refs`/`effect_numbers`）。 |
+| `ygo_flow/flow_check.py` | `analyze_flow`：保守的静态语义“编译器”，报告阶段/区域/资源/结算完整性错误与警告。 |
+| `ygo_flow/flow_work.py`、`flow_library.py`、`flow_review.py` | flow 沙箱工作文件（含 `.macro` 缓存/动态 entry 加载）、持久库（含 meta 缓存）与复盘辅助。 |
+| `ygo_flow/core_dryrun.py` | 可选的 `ygo-flow-dryrun` sidecar HTTP 客户端（标准库 urllib；不可用时降级到静态检查）。 |
+| `ygo_flow/policy.py`、`playbook.py` | flow 条件求值/响应计划辅助（`_ctx`/`_cond`/`offer_name`）与通用配置加载。 |
+| `skills/ygo-flow-dsl/`、`skills/ygo-asset-curation/` | 现行 3.0 文本 DSL 书写主册 + 七册 references（含 `subflows-and-control.md`，语法权威）；资产整理方法论（复盘/评审集成方专用，主册 + 4 分册：功能唯一/决策分明/先验证再持久化/补 meta）。`skills/ygo-flow-authoring.md` 保留方法论/历史，顶部有指针，末尾有 2027-01-01 与 2027-01-02 增补节。 |
+| `examples/` | `examples/flows/01–06` 为 3.0 文本教学示例（含 `spsummon` 宏、`opp chain` 作用域、`phase`、`end`、子 flow `def`/`call` + `try`）；`examples/text/live-twin-chain.flow` 为 README §6 同款 3.0 文本示例；`examples/decks/*.ydk` 仅为提取器 `--deck` 演示卡号表。卡数据自备。 |
+| `tools/card_contract_extractor/` | 卡牌契约静态提取器（BYO-scripts：自备 `cards.cdb`/Lua 本地生成）与说明；本仓库不含卡牌数据或生成契约。 |
+| `tests/` | 合成卡库与合成契约的纯单测（不需要真实 `cards.cdb`；当前 **149 tests OK**，含子 flow/控制流/select=assert/`effect=N`/动态 entry 骨架/if-else verdict/导入冒烟，以及提取器的合成 Lua/cdb fixture 测试）。真实快照/引擎测试在 dryrun 仓库或使用者本地。 |
+| `docs/` | 设计文档、提取器文档、3.0 规范摘要、历史 JSON 参考与性能数据（均不含真实卡数据）。 |
+
+#### 快速开始（原版，已由新 README「示例」节取代）
+
+需要 Python 3.9+，无第三方依赖：
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+```python
+from ygo_flow import flow, flow_check, flow_compile, flow_text
+
+text = open("examples/flows/01-normal-summon-search.flow", encoding="utf-8").read()
+doc = flow_text.parse_flow_text(text)        # 3.0 文本 → canonical；卡名可留待 card_db 解析
+res = flow_compile.compile_flow_text(text, deck="ExampleDeck")  # 静态编译；无卡数据也能跑
+# res["ok"] is True；有真实快照时 compile 才走 ygo-flow-dryrun 证明卡效
+
+# 卡数据由使用者提供（本仓库不附带 cards.cdb）：
+db = flow.CardDB("/path/to/your/cards.cdb")
+doc = flow_text.parse_flow_text(text, card_db=db)   # 连同 @cards/meta 的卡名/卡号一起校验
+result = flow_check.analyze_flow(doc, observation, card_db=db)
+# result == {"ok": bool, "errors": [...], "warnings": [...]}
+```
+
+`observation` 是 JSON 对象：玩家 LP / 手牌 / 怪兽区 / 魔陷区 / 墓地，对手计数与连锁等，形状见 `tests/fixture_db.py::make_obs`。`examples/flows/` 的六份 3.0 文本教学示例与读法见 [examples/README.md](examples/README.md)；`python scripts/validate_examples.py` 可验证全部示例（`03-*` 自动用 `opponent_response=True`），示例卡名来自 OCG 卡名，请自行适配你的 `cards.cdb`。**本仓库不提供任何卡数据、脚本或禁限表。**
+
+卡牌契约提取器（自备 YGOPro 数据目录；生成物只留本地）：
+
+```bash
+python tools/card_contract_extractor/build_card_contracts.py \
+  --ygopro-dir /path/to/ygopro --card 12345678 --out local-contracts
+python -m unittest tests.test_card_contract_extractor -v
+```
+
+#### 静态检查能证明什么、不能证明什么
+
+`flow.validate_flow` 检查 schema、卡组名、卡号、步骤嵌套（深度 8）、原始步骤总数（120）与循环上限（20）；有卡库时还检查引用的卡在卡组内、卡类型符合操作（如 `summon` 需要可通常召唤的怪兽，而非融合/连接）。未知字段与拼写错误是错误。
+
+`flow_check.analyze_flow` 从当前 observation 出发走声明的结构：主怪兽区/魔陷区容量、解放需求、阶段/prompt 顺序、“`end` 之后还有步骤”等资源推理。错误带 **1-based 先序原语步骤号**与 JSON 路径（如 `step: 4`、`path: "steps[3]"`）。警告永远不会拒绝 flow。
+
+它故意保守，**不读卡效文本**：`activate` 之后的资源算术成为假设（警告 `effect_not_modeled`）；任何依赖抽卡、检索、对手响应或未建模文本的东西都是警告而非错误。目标合法性、当前 cost/限制、卡效结算与手牌可用性只由真实引擎在运行时裁决；映射不上就中断。
+
+#### 历史运行时模型（2026-12-27；保留作背景）
+
+`flow.new_state(doc)` 创建解释器栈；`flow.peek(state, obs)` 解析 `if` / `while` / `repeat` 并返回下一个原语；真实决策点调用 `flow.try_execute(state, prompt, params, offers, obs)`，返回 `{"kind": "done"}`、`{"kind": "step", "choice": [...]}`、`{"kind": "auto", ...}` 或 `{"kind": "interrupt", "reason": ...}`。**这份旧代码**中 `optional` 步骤无合法映射会被跳过，没有 `select_chain` / `opp` / `phase` / `resume` / `assert` 原语；2027-01-01 设计已删除 `optional` 跳过通道、支持显式 `chain`/`chain_pass`，并拒绝没有已承诺动作的单步/纯提示 flow。控制器不在本仓库。
+
+#### 诚实状态
+
+这是基础设施 + 一个**负结果**，不是强力的游戏王玩家。抽取时的真机评估中，运行这套 DSL 的上层集成 agent（YgoPlayer）**0 胜 4 负**（每局 LP 0:8000）；之后的教练循环轮次（同时改了控制器与知识，不在本仓库）5 胜 31 负、0 胜 28 负。我们不对棋力作任何宣称。
+
+我们认为可复用的是流程本身：验证器在环——便宜的静态检查拦截 LLM 写的计划，计划以数据而不是逐决策序列表达，每种失败都降级为警告/交回 LLM，而不是卡死对局。那次评估里 flow 启动 12 次、完成 9 次、中断 3 次；5/5 次续写机会被采用；一次被拒的 replan 在校验反馈后修正成功。
+
+本仓库当前包含已同步的 **L1 DSL 层**（3.0 文本解析、canonical 校验/执行、静态检查、编译器/行号、flow 沙箱/库/复盘辅助、条件/响应计划辅助、skills、合成卡库单测）与卡牌契约静态提取器工具 `tools/card_contract_extractor/`（BYO-scripts，只含工具代码、不含数据或校准）。它不包含决斗引擎、LLM 客户端/控制器或快照 dryrun sidecar，也不含卡牌契约数据；真实引擎推演在独立仓库 `ygo-flow-dryrun`（AGPL-3.0-or-later）。
+
+#### 已知限制
+
+- 项目处于高频开发期：main 直推、无版本化发布、无 tag；没有稳定性保证，API / DSL 可能随时变化。
+- 性能证据来自上层业务集成的参考控制器（YgoPlayer）及其事件日志，不能仅凭本仓库复现；早期测量来自旧版 JSON 骨架（69b614e），不代表当前 3.0 DSL 的性能。
+- 前后对比是初步的：一波进行中的四个 session、前 90 个决策事件，没有完赛与胜率；95.3%/97.4% 是 85 次 LLM 决策的样本，不是整轮或受控估计；也没有把测量到的变化与棋力变化挂钩。
+- 本仓库测试是纯 DSL/检查器/合成卡库与合成契约单测；控制器级集成测试留在集成的上层业务中，真实快照/引擎测试在 dryrun 仓库或使用者本地。
+- 卡牌契约提取器只做 Lua 静态轻解析（不执行 Lua、不做真实结算）；复杂动态 filter/分支可能标 `dynamic`/`unknown`，`complete` 不等于已验证；契约只是辅助，真实引擎为准。真实卡库的端到端验证不在本仓库，仓库不含任何卡牌数据或生成契约。
+- prompt skills 是中文且未翻译；它们是 prompt 资产，不是库代码。
+- 示例 flow 与卡组是具体策略资产；是否适合你的用途请自行判断/替换。
+- 运行时从不执行任意代码，但也不能证明效果一定会结算；真实引擎 offer 才是事实。
+- 本仓库不做卡效模拟/对手模型；真实引擎推演由 ygo-flow-dryrun 提供。
+
+#### 公开范围与宿主边界（依赖单向性，而非保密）
+
+公开边界判据是**依赖单向、公开仓自包含**：本基础设施不依赖任何上层业务/实例数据，上层业务可以依赖 ygo-flow。
+
+- **本仓库公开的基础设施**：DSL 文本/校验/编译器/执行器、推演客户端与 `ygo-flow-dryrun` 的字段级协议、flow 沙箱/库/复盘辅助、卡牌契约**只读加载器**与静态提取器工具代码、技能与公开文档/合成 fixture 测试。
+- **由集成宿主自建（不随本仓库）**：控制器、authoring loop、默认决策候选源（`default_candidates`）、策略/经验脚本运行与复盘、决策上下文/决策追踪、卡牌契约的渲染/提示注入/归因、契约校准脚本/数据/场景、快照抓取与运行期默认编排、训练与实例数据。它们不是 ygo-flow 的依赖；公开包在没有任何宿主组件时也能导入、编译和运行静态检查。
+- **BYO / 上游许可数据**：真实 `cards.cdb`、Lua 脚本、生成的契约 JSON、卡文与禁限表不进本仓库；提取器工具可以公开，数据由使用者本地生成并自行遵守上游许可（不要再次分发）。
+- **待持续同步**：公开单测、示例、文档与代码细节对齐；仓库处于高频开发期，以 main 最新代码为准。
+
+> 许可提醒：卡牌契约提取器读取的 OCGCore Lua 脚本、`cards.cdb` 及派生的契约数据（卡文、效果文本、卡名/卡号/脚本片段）归上游与权利人所有（脚本常见 GPL-2.0 等，以数据源为准；卡名/卡文/卡图受 Konami 版权与商标约束）；本仓库只含 MIT 的工具代码，不包含这些数据，也不提供校准脚本/数据。请使用自备 `cards.cdb`/Lua 在本地生成，**生成的契约数据只留本地使用，不要再分发**。
+
+#### 许可与归属
+
+MIT —— 见 [LICENSE](LICENSE)。Python、Markdown 等适合注释的格式带 `SPDX-License-Identifier: MIT` 头；JSON 与 YDK 数据文件由根 LICENSE 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 的出处说明覆盖。本仓库不捆绑第三方代码（示例中出现的 WindBot/koishipro-core/ProjectIgnis 仅为参考/互操作对象，不随包分发）。
+
+完整设计规范见 [docs/flow-text-3.0.md](docs/flow-text-3.0.md) 与 [docs/design-20270101.md](docs/design-20270101.md)；当前代码的字段级契约见 [docs/dsl.md](docs/dsl.md)。
+
 ## 2027-01-02 — 同步子 flow/控制流/`effect=N`/select=assert、只读契约加载器、提取器全量增量与集成契约（L1）
 
 > 历史条目中的「私有主仓/私有 L3/不能公开」措辞为当时口径；按 2027-01-02 口径，这些是上层业务/宿主（YgoPlayer 等）或上游许可 BYO 数据，不构成本基础设施的依赖。历史条目中的测试数为当时实测。
