@@ -1,4 +1,4 @@
-# ygo-flow-text/3.0 文本 DSL 规范摘要（2027-01-01）
+# ygo-flow-text/3.0 文本 DSL 规范摘要（2027-01-02）
 
 > **文档状态：文档反映 2027-01-01 设计，并已随本仓库代码同步（`ygo_flow/flow_text.py` 实现解析/序列化/行号，`flow_compile.py` 实现编译与作用域拒绝，`flow_macro.py` 实现 `spsummon` 编译期展开）。**
 > 本文件是规范的中文摘要，编写示例与错误码教学以 `skills/ygo-flow-dsl/` 为准。canonical 内部表示仍是 `ygo-flow/1` JSON。
@@ -7,7 +7,7 @@
 
 **flow 文件 = 直接可执行的语句序列**：`activate` / `summon` / `chain` / `phase` / `if` / `while` / `assert` 等（手写 `resume` 已关闭，续写只在提交层用动态 entry）；`select_card` 等结算提示步骤必须写在触发动作的 `effect {}` / `cost {}` 内（见 §1.1），不写 `schema/id/deck/description/when/require`，不用 `steps { }` 包裹。运行/安装条件由经验脚本（exp_script）决定，flow 只写执行计划。
 
-**哲学**：flow = 意图声明；经验脚本 = 可进化策略层（只在复盘 P6 修改，一局内版本恒定）；引擎 = 事实层。flow 显式写的 > 置信度最高且编译验证通过的经验脚本默认 > 程序机械默认。
+**哲学**：flow = 意图声明；集成方可选的策略/默认候选层（宿主自建，复盘时演进、一局内版本恒定）；引擎 = 事实层。flow 显式写的 > 置信度最高且编译验证通过的集成方默认候选 > 程序机械默认。
 
 ## 1. 文件形态
 
@@ -56,9 +56,9 @@ effect {
 ```
 
 - 行动头：`activate / summon / spsummon / set_monster / set_spell / reposition`；`chain 卡名 { ... }` 是我方连锁；`opp chain 卡名 { ... }` 是预期对手动作（见 3.4）。
-- 含决策步骤的 `cost`/`effect` 必须写出；省略只对全自动块或 `auto` 覆盖的提示成立，**不绕过逐行动最小结算**（真实 dryrun 仍要求每个 activate/summon/spsummon 推进到结算完成，或按合法未知截断）。
+- 含决策步骤的 `cost`/`effect` 必须写出；省略只对全自动块或机械默认成立的提示成立（`auto {}` 已移除），**不绕过逐行动最小结算**（真实 dryrun 仍要求每个 activate/summon/spsummon 推进到结算完成，或按合法未知截断）。
 - **`chain` 块合法内容只有** `cost { ... }` / 嵌套 `chain`/`opp chain` / `pass` / `effect { ... }` / 平级 `place`（手写 `resume` 已关闭）。提示步骤（`option`/`select_card`/`effect_yes`/`effect_no`/`position` 等）不能裸写在 chain 块内，必须包进 `effect { ... }`（cost 步骤进 `cost { ... }`）。`return unknown` 也不能写在 chain 直接层——它只能写在产生未知的 `effect {}`/`cost {}` 最后一行，否则报 `text_scope_violation`（不是 `chain_unsupported_stmt`）。反例 `chain 灰流丽 { option 0 }` 报 `chain_unsupported_stmt`（带 1-based 行列/snippet；提示写 `effect { … }`）。只有真正缺 `}` 才报 `text_unbalanced`；`opp <action>` 块同理（`opp_unsupported_stmt`）；**不做自动补 `}`**。
-- **`chain` = 发动效果（规则语义）**：`chain <卡> { effect { ... } }` 表达发动这张卡的效果；引擎可能推 `select_chain` offer，也可能推 `select_effect_yn`/`select_yesno`（`params.card` 指向该卡）。对同一张卡的 yn 窗口，`chain` 隐含 `yes`（运行期与 dryrun 同源），且显式 `chain` 优先于 `auto.select_effect_yn`。`chain <卡> { }`（空块）只表示发动、不写显式结算步骤（`effect { }` 可省略，由引擎/默认链处理）；要表示不发动登场诱发，用 `chain_pass`，或在 `spsummon` 宏里写空块/`pass`/`effect_no`。登场诱发不要写 `effect_yes`/`effect_no`。
+- **`chain` = 发动效果（规则语义）**：`chain <卡> { effect { ... } }` 表达发动这张卡的效果；引擎可能推 `select_chain` offer，也可能推 `select_effect_yn`/`select_yesno`（`params.card` 指向该卡）。对同一张卡的 yn 窗口，`chain` 隐含 `yes`（运行期与 dryrun 同源）；`auto {}` 已移除，机械默认由执行层无条件处理（活跃 flow 未声明的可选诱发由计划主动答 no）。`chain <卡> { }`（空块）只表示发动、不写显式结算步骤（`effect { }` 可省略，由引擎/默认链处理）；要表示不发动登场诱发，用 `chain_pass`，或在 `spsummon` 宏里写空块/`pass`/`effect_no`。登场诱发不要写 `effect_yes`/`effect_no`。
 - **`end` 与 End 阶段**：`end` 结束回合；flow 在该步完成。flow 执行 `end` 后若未在 `end` 之后写 `chain`/`chain_pass`/`phase End`，本回合 End 阶段由我方发起的 `select_chain` 窗口由执行层机械 pass（强制窗口取首个 forced）；`chain_owners` 含 opponent/unknown 的响应窗口不受影响。想在 End 阶段行动，在同一 flow 的 `end` 之后写 `chain`/`chain_pass` 或 `phase End` 块。
 
 ### 3.2 提示步骤
@@ -69,7 +69,7 @@ effect {
 | `effect_yes` / `effect_no` | select_effect_yn / select_yesno | 是/否 |
 | `option 0` | select_option | 0 基 option 序号 |
 | `position face_up_attack` | select_position | 表示形式 |
-| `place zone=spell column=2` / `place 2` / `place` | select_place/select_disfield | zone/column/player 按引擎语义；序号 0 基；`place` 单写=首个合法位置；**省略**进入默认决策链（经验脚本默认经同一 dryrun 编译验证 > 机械默认）。注意 `place zone=extra` 是额外卡组（location 64，仅用于选卡），EMZ 落位用 `place 序号` 或 `zone=monster column=5\|6` |
+| `place zone=spell column=2` / `place 2` / `place` | select_place/select_disfield | zone/column/player 按引擎语义；序号 0 基；`place` 单写=首个合法位置；**省略**进入默认决策链（集成方可选默认候选经同一 dryrun 编译验证 > 机械默认）。注意 `place zone=extra` 是额外卡组（location 64，仅用于选卡），EMZ 落位用 `place 序号` 或 `zone=monster column=5\|6` |
 | `pass` | select_chain | 仅在连锁槽位；`any_forced` 时非法 |
 | `announce 卡名` | announce_card | 仅 dryrun 建模；运行期跳过（WindBot 自行处理真实宣言） |
 | `attack any prefer=max_atk` | select_battle | 可 `direct_only` |
@@ -96,7 +96,7 @@ end
 ```
 
 - 条件是只读环境变量（33 键 → 文本层 26 个变量写法，`and` 连接；不支持 `or`/用户变量/算术）：`turn_player == you|opponent`、`phase in [...]`、`you_lp >= N`、`you_hand_count_gte`、`opponent_monster_count_gte`、`chain_empty`、`not you_field_empty`、`you_hand_names_any [..]` 等。步骤可带 `when <条件>`（执行期条件）；条件不成立是**中断**交 replan，不是跳过。
-- **运行/安装条件不在 flow 里**：顶层 `when`/`require` 已移除；何时安装/使用哪个 flow 由 exp_script（按轴经验脚本）决定。flow 内 `if`/`while`/`branch` 是执行中的分支，不是安装条件。
+- **运行/安装条件不在 flow 里**：顶层 `when`/`require` 已移除；何时安装/使用哪个 flow 由集成方决定（可选扩展点 `default_candidates` / 宿主策略层）。flow 内 `if`/`while`/`branch` 是执行中的分支，不是安装条件。
 - `optional` 不再跳过任何步骤（字段仅为兼容保留）。
 
 ### 3.4 `opp` / scope 双语义
@@ -227,15 +227,15 @@ effect {
 
 ## 6. 参数省略族与默认决策链
 
-- 总原则：**省略 = 按引擎唯一合法值 / 经验脚本默认 / 机械默认；写了 = 显式断言**（写错带 1-based 行号报错）。卡名保留。
+- 总原则：**省略 = 按引擎唯一合法值 / 集成方默认候选 / 机械默认；写了 = 显式断言**（写错带 1-based 行号报错）。卡名保留。
 - `count`：`select_card` 在引擎固定数量时省略（offer `params.count=1`，或 `min=max`，默认 1）；多选（`min<max`）才写 `count=min|max|N`；写整数 N 不在 `[min,max]` 内 → 该步失败 `step_no_legal_mapping`（compile/dryrun 带行号；运行期 replan），不再夹值；`auto.select_card.count` 同规则。
-- 唯一 option / 强制 effect_yes：`select_option` 只有一个 option，或 `select_effect_yn`/`select_yesno` 只有 yes（无 no offer）→ 强制单 offer 自动结算（`auto=forced_unique`），该提示不需要写步骤；若 flow 显式写了 `flow.auto` 映射，它是断言，映射失败不回退。省略不绕过逐行动结算完整性。
-- **`chain` 意图优先于 `auto`**：显式 `chain` 步骤对同名卡 yn 窗口隐含 yes，即使 `auto.select_effect_yn` 写了 `yes=false`，步骤仍先应答（`try_execute` 先试步骤再试 auto）；`spsummon` 的空块/pass 与 chain 意图同理，编译器在候选验收阶段直接拒绝与意图矛盾的候选。
-- 默认决策链：flow 显式步骤/auto/response/phase_policy > 经验脚本默认（按置信度降序逐个试编译，第一个通过者接管；source=exp_default）> 机械默认（select_place 首个合法 place；己方 select_chain 非 forced pass / 首个 forced；source=flow_auto，`flow_default_source=mechanic`）。
-- 候选经验脚本来自当前活跃 revision 中 prompt 相关、可执行、`matched_pattern`/`confidence`/`suggested_choice` 有效且通过 `pilot.validate_choice` 的脚本；默认最多 3 个候选、最低置信度 0.6。
+- 唯一 option / 强制 effect_yes：`select_option` 只有一个 option，或 `select_effect_yn`/`select_yesno` 只有 yes（无 no offer）→ 强制单 offer 自动结算（`auto=forced_unique`），该提示不需要写步骤；`auto {}` 已移除；唯一/强制窗口的 select 步骤写了即断言（`select_assert`：自动层/引擎结算满足即继续，多 offer 绝不跳过）。省略不绕过逐行动结算完整性。
+- **`chain` 意图优先于机械默认**：显式 `chain` 步骤对同名卡 yn 窗口隐含 yes；`spsummon` 的空块/pass 与 chain 意图同理，编译器在候选验收阶段直接拒绝与意图矛盾的候选。活跃 flow 未声明的可选 `select_effect_yn` 由计划主动答 no（`auto=plan_effect_no`）。
+- 默认决策链：flow 显式步骤/response/phase_policy > 集成方默认候选（可选；按置信度降序逐个试编译，第一个通过者接管；source=exp_default）> 机械默认（select_place 首个合法 place；己方 select_chain 非 forced pass / 首个 forced；source=flow_auto，`flow_default_source=mechanic`）。
+- 候选来源由集成方提供（例如 `default_candidates(event)` 回调）；候选须 prompt 相关、`choice` 非空且合法；公开包不内置候选库，默认最多 3 个候选、最低置信度 0.6 由宿主/设置控制。
 - 编译器就是仲裁者：把候选人建议的 choice 代入当前剩余 flow，从当前真实快照跑同一个 OCGCORE dryrun（TS `options.default_overrides`，按 default 事件 occurrence 定位）；整条 flow 通过才算通过。最高置信度失败 → 顺延下一个；全部失败 → 机械默认。choice 与已编译机械默认相同者按等价直接通过。
 - 推演一致性：compile/dryrun 与运行期共用同一默认决策链的候选排序与 TS 同一 override 契约；compile 从一次抓取的快照出发，按 default 事件顺序逐个解析、已解析 override 作前缀复用（默认 4 事件 / 6 次尝试 / 8 秒）；候选排序缓存 256、运行期同位置结果缓存 16。
-- 范围：只覆盖 flow 内的机械默认点；非 flow 场景的 exp_script 既有路径不动。flow 显式步骤永远最优先（写错不静默回退）。
+- 范围：只覆盖 flow 内的机械默认点；非 flow 场景由宿主自行决定。flow 显式步骤永远最优先（写错不静默回退）。
 
 ### 6.1 单卡糖（2027-01-01）
 
@@ -258,8 +258,8 @@ effect {
 
 ## 8. canonical JSON 与展示
 
-- canonical：`ygo-flow/1`，字段 `schema/id/deck/steps/auto/response/phase_policy/returns/annotations/meta`（`resume` 仅历史记录/渲染兼容，模板提交会被拒）；`when/require` 仅旧 JSON 输入里可能出现（引擎仍支持执行检查），新文本不再生成/教学。
-- 序列化 `flow_to_text(doc)` 一律输出 3.0 裸正文（`# ygo-flow-text/3.0` + 可选 auto/response/phase_policy + 裸语句；历史文档含 `resume` 元数据时按原形态渲染）。旧 JSON 文档转换时 `when/require/id/deck/description` 会被丢弃（gating 迁移到 exp_script 后再变文本）。
+- canonical：`ygo-flow/1`，字段 `schema/id/deck/defs/steps/response/phase_policy/returns/annotations/meta`（`auto` 已移除，仅历史文档兼容；`resume` 仅历史记录/渲染兼容，模板提交会被拒）；`when/require` 仅旧 JSON 输入里可能出现（引擎仍支持执行检查），新文本不再生成/教学。
+- 序列化 `flow_to_text(doc)` 一律输出 3.0 裸正文（`# ygo-flow-text/3.0` + 可选 response/phase_policy + 裸语句；历史文档含 `resume` 元数据时按原形态渲染）。旧 JSON 文档转换时 `when/require/id/deck/description` 会被丢弃。
 - 展示：文本 DSL（默认）→ 结构化大纲 → 原始 JSON；`.flow` 文本源直接展示（保留注释与历史嵌套 resume 原文）。
 
 ## 9. 错误码速查（当前设计）
@@ -274,4 +274,32 @@ effect {
 
 ## 10. 与本仓库代码的对应
 
-以上为 2027-01-01 设计，并已在当前 `ygo_flow/` 实现：`flow_text.py`（3.0 解析/序列化/行号/结算作用域/单卡糖/`returns[0].container`/头注释 meta/`spsummon` 解析与动态 entry 拒绝）、`flow.py`（canonical 校验/执行、`select_card` 合并回答 `select_unselect_card`、`derive_entry_choice`、`prompt_mismatch` 新文案、`chain` 对同名卡 yn 隐含 yes、`validate_flow_meta`）、`flow_macro.py`（`spsummon` 展开/旧平铺 gate）、`flow_compile.py`（文本→canonical、动态 entry、`allow_short` 作用域拒绝、宏 resolver）、`flow_check.py`、`flow_locate.py`、`flow_work.py`（宏缓存/动态 entry 加载）、`flow_library.py`、`core_dryrun.py` 与 `policy.py`/`playbook.py`。公开测试见 `tests/`（合成卡库，无真实卡数据）；真实引擎推演在 `ygo-flow-dryrun` 仓库。旧 JSON 字段参考见 [dsl.md](dsl.md)（2026-12-27 历史）。
+以上为 2027-01-01/02 设计，并已在当前 `ygo_flow/` 实现（2027-01-02 新增 `flow_subflow.py`、`flow_control.py`、`flow_effect.py`、`card_contracts.py` 与 `effect_numbers` 契约支撑；详见 [subflows-and-control.md](subflows-and-control.md)、[integration-contract.md](integration-contract.md)）：`flow_text.py`（3.0 解析/序列化/行号/结算作用域/单卡糖/`returns[0].container`/头注释 meta/`spsummon` 解析与动态 entry 拒绝）、`flow.py`（canonical 校验/执行、`select_card` 合并回答 `select_unselect_card`、`derive_entry_choice`、`prompt_mismatch` 新文案、`chain` 对同名卡 yn 隐含 yes、`validate_flow_meta`）、`flow_macro.py`（`spsummon` 展开/旧平铺 gate）、`flow_compile.py`（文本→canonical、动态 entry、`allow_short` 作用域拒绝、宏 resolver）、`flow_check.py`、`flow_locate.py`、`flow_work.py`（宏缓存/动态 entry 加载）、`flow_library.py`、`core_dryrun.py` 与 `policy.py`/`playbook.py`。公开测试见 `tests/`（合成卡库，无真实卡数据）；真实引擎推演在 `ygo-flow-dryrun` 仓库。旧 JSON 字段参考见 [dsl.md](dsl.md)（2026-12-27 历史）。
+
+## 11. 2027-01-02 新增：子 flow、try/any、effect=N、select=assert
+
+### 11.1 子 flow `def`/`call`
+
+- 文件顶层 `def <name> { ... }`（限定单一 phase，禁 `phase`/`opp phase`/`end`）；`call local:<name>`（会话级注册表；同文件无需 resolver）、`call lib:<deck>/<flow_id>/<def_name>`（宿主 flow 库最新 active）。
+- 引用不是复制；环/深度 8/体量 2048 错误码见 [subflows-and-control.md](subflows-and-control.md)。宿主通过 `compile_flow_text(..., subflow_resolver=resolver)` 注入会话注册表与库解析。
+
+### 11.2 控制流 `try` / `any`
+
+- `try` 可选（不可行跳过并记录原因）；`any { ... }` 备选按顺序探测，第一个可行者执行，全不可行才中断；`try any { ... }` 为可选优先级选择。
+- 只能写在计划层（不能进 chain/effect/cost 结算作用域，`text_control_scope`）；可行性=静态编译+真实 dryrun；探针函数 `probe_fn` 由宿主注入，预算默认每节点 8 次/4000ms，默认短路；`ygo_flow.flow_control.probe_doc/probe_node/fallback_steps` 是纯逻辑实现。
+
+### 11.3 `effect=N`（卡文效果序号）
+
+- `chain <卡名|卡号> effect=N { ... }` 中的 N 是卡文序号①②③（1-based），不是 offer 顺序/索引；编译器通过契约 `effect_numbers` 映射到引擎 desc。
+- 与 `index`/`desc_contains`/`offer` 互斥（`effect_selector_conflict`）；必须写卡名或卡号（`effect_selector_card_required`）；契约缺失/旧/冲突/未映射分别报 `effect_number_contract_missing`/`effect_number_contract_stale`/`effect_number_conflict`/`effect_number_missing`，均带 1-based 行号。
+- 契约数据 BYO：用公开提取器生成，放到 `YGO_CARD_CONTRACTS_DIR`（默认 `<cwd>/card_contracts`）。缺数据时 `import ygo_flow` 仍成功，编译 `effect=N` 才报错。
+
+### 11.4 唯一/强制 select = assert、动作无 chain、plan_effect_no
+
+- 唯一/强制窗口（单合法候选、唯一 option、只有 yes/no、唯一 position）的 select 步骤可省略；写了=断言，引擎自动结算或被强制/机械层代答都视为满足并继续（`select_assert`），多 offer 绝不跳过。
+- 动作步（activate/summon/spsummon/set_*/attack 等）没有写 `chain`：该动作结算期间的 `select_chain` 窗口机械 pass（forced 时取首个 forced；由宿主执行层负责）。
+- 活跃 flow 未声明的可选诱发 `select_effect_yn`：计划主动答 no（`auto=plan_effect_no`）；无活跃 flow 覆盖的 yn 窗口仍机械默认 yes；`select_yesno` 默认 yes 不变。
+
+### 11.5 动态 entry 骨架强化
+
+- entry 的 `id:<n>` 定位器也匹配裸整数糖保存的 `names=[<n>]`；`entry` 骨架必须用当前在飞证据（活动 flow `open_actions`、`obs.chain`、`params.card`、历史回执）双向核对，纯历史回执不能冒充在飞；骨架显示区分 phase 锚点与动作骨架。

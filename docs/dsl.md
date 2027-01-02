@@ -1,6 +1,6 @@
 # ygo-flow/1 — language reference
 
-> **2026-12-27 历史文档。** 本文描述 `ygo-flow/1` JSON 骨架的字段与语义；2027-01-01 起书写层为 `ygo-flow-text/3.0` 文本 DSL（见 [flow-text-3.0.md](flow-text-3.0.md) 与 [design-20270101.md](design-20270101.md)），当前 `ygo_flow/flow.py` 已同步新版校验/执行器。早期 JSON 字段语义多仍适用，但新增 `place`/`chain`/`phase`/`assert` 等请以 design 与 skill 为准。
+> **2026-12-27 历史文档。** 本文描述 `ygo-flow/1` JSON 骨架的字段与语义；2027-01-01 起书写层为 `ygo-flow-text/3.0` 文本 DSL（见 [flow-text-3.0.md](flow-text-3.0.md) 与 [design-20270101.md](design-20270101.md)），当前 `ygo_flow/flow.py` 已同步新版校验/执行器。**注意：本文中的 `auto.select_*`/`flow.auto` 已随 `auto {}` 于 2027-01-01 移除（`text_auto_removed`），仅作历史记录；机械默认由执行层无条件处理。** 早期 JSON 字段语义多仍适用，但新增 `place`/`chain`/`phase`/`assert` 等请以 design 与 skill 为准。
 
 `ygo-flow/1` is a small declarative plan language made of plain JSON data.  It
 cannot execute arbitrary code.  A document describes a sequence of "primitive"

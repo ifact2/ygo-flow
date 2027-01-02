@@ -1,11 +1,11 @@
 # Performance evidence: where the LLM's thinking time goes
 
-> **2026-12-27 快照文档 / Snapshot document.** 本文件记录 2026-12-27 的测量结果，数据来自私有 YgoPlayer 参考控制器的事件日志（控制器、引擎与原始日志不随仓分发）。仅含技术性能统计（LLM 调用、耗时、token）与实验元数据。2027-01-01 设计见 [design-20270101.md](design-20270101.md)；仓库代码仍为 2026-12-27 骨架。
+> **2026-12-27 快照文档 / Snapshot document.** 本文件记录 2026-12-27 的测量结果，数据来自上层业务集成的参考控制器（YgoPlayer）的事件日志（控制器、引擎与原始日志不随仓分发）。仅含技术性能统计（LLM 调用、耗时、token）与实验元数据。2027-01-01/02 设计见 [design-20270101.md](design-20270101.md)；本文中的 `auto.select_*` 等写法仅为当时历史事实（`auto {}` 已于 2027-01-01 移除，现行以 `docs/flow-text-3.0.md` 与 skills 为准）。
 
-*Snapshot: 2026-12-27 23:32 +08:00. Scope: the private YgoPlayer reference
-controller and its coach-loop event logs. This repository is the Phase 0
-ygo-flow package; the controller, the duel engine and the raw event logs are
-not included.*
+*Snapshot: 2026-12-27 23:32 +08:00. Scope: an upper-layer integrated reference
+controller (YgoPlayer) and its coach-loop event logs. The controller, the duel
+engine and the raw event logs are not included. References to `auto.select_*`
+are historical (the `auto {}` block was removed on 2027-01-01).*
 
 ## In one screen
 

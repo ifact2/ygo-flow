@@ -2,6 +2,18 @@
 
 本仓库的变更记录。仓库处于**高频开发状态**：main 直推、无版本化发布、无稳定性保证；API/DSL 可能随时变化。
 
+## 2027-01-02 — 同步子 flow/控制流/`effect=N`/select=assert、只读契约加载器、提取器全量增量与集成契约（L1）
+
+> 历史条目中的「私有主仓/私有 L3/不能公开」措辞为当时口径；按 2027-01-02 口径，这些是上层业务/宿主（YgoPlayer 等）或上游许可 BYO 数据，不构成本基础设施的依赖。历史条目中的测试数为当时实测。
+
+- 新增公开模块 `ygo_flow/flow_subflow.py`（`def`/`call` 引用展开、宿主 resolver、provenance）、`ygo_flow/flow_control.py`（`try`/`any` 探针编排、预算/降级/回退，纯 stdlib）、`ygo_flow/flow_effect.py`（`effect=N` 卡文序号→desc 解析与传输装饰）、`ygo_flow/card_contracts.py`（只读契约加载器：`load_contract`/`find_refs`/`effect_numbers`/`set_data_dir`，数据目录 `YGO_CARD_CONTRACTS_DIR`，默认 `<cwd>/card_contracts`；数据 BYO）。
+- `ygo_flow/{flow,flow_text,flow_compile,flow_check,flow_locate,flow_library,flow_work,core_dryrun,flow_macro,policy,playbook,flow_review}.py` 同步上游 2027-01-02 增量：`try`/`any` 校验与执行形状、唯一/强制 select=assert、动作无 chain 的 plan yn no（`plan_effect_no`）、动态 entry 骨架强化（严格在飞证据、`id:` 定位、名称感知显示）、if/else verdict（未走分支 skipped）、`flow_library` 的 `def_names`、`spsummon` 契约摘要、`(optional) default_candidates` 默认候选链。
+- 集成契约与措辞：`core_dryrun`/`flow_macro` 只读契约加载改为公开模块（不再静默缺失）；`policy`/`playbook` 文档中性化（宿主可选、BYO guards.json）；`core_dryrun` 归因等上层能力文档化为可选扩展。
+- 提取器 `tools/card_contract_extractor/build_card_contracts.py` 以公开版为基线合入上游增量：branch-aware prompts、隐式 `select_place`、`spsummon` 元数据、`effect_numbers`（`ygo-card-effect-numbers/1`）；保留公开清洗（BYO 参数化、无自动校准搜索、错误退出、`with` 卫生、`flow_supported`/`raw` 修正）。
+- 文档/技能：新增 `docs/subflows-and-control.md`、`docs/integration-contract.md`；`ygo-flow-dsl` 主册 + 七册同步（新增 `subflows-and-control.md`）；`ygo-flow-authoring.md` 末尾新增 §11（不整份覆盖）；`ygo-flow-authoring` 历史条目加 as-of 注；manifest 公开过滤版 15 id；清理旧 `auto`/旧 phase 容器教学；README/CHANGELOG/docs 按依赖单向性口径重写（上层业务/BYO/可选集成）；`docs/flow-text-3.0.md` 补 2027-01-02 语义；历史文档（`docs/dsl.md`/`docs/performance.md`）加 as-of 注。
+- 新公开测试（合成 fixture/契约，不使用真实卡数据）：`test_flow_subflow_20270102.py`（19）、`test_flow_control_20270102.py`（19）、`test_effect_number_20270102.py`（21）、`test_flow_select_assert_20270102.py`（7）、`test_ifelse_verdict_20270102.py`（5）、`test_entry_skeleton_20270102.py`（7）、`test_import_smoke_20270102.py`（2）；提取器测试 19→24（新增 `SetDescription(aux.Stringid)` 序号/冲突/未映射、branch、implicit、spsummon 元数据）；旧测试 `test_flow_sync_20270101.py` 的 yn 期望按 `plan_effect_no` 新语义更新。
+- 验证：公开 unittest **149 OK**（原 64）；`scripts/validate_examples.py` 通过；`public_repo_check.py` 两仓工作树+全历史 0 命中、README 声明块 OK；L2 同步见 ygo-flow-dryrun CHANGELOG（23 suites / 140 tests）。
+
 ## 2027-01-02 — phase 瞬时语义 / `flow.auto` 移除 / 动态 entry 的 phase 上下文（L1）
 
 - `ygo_flow/{flow,flow_text,flow_compile,flow_macro,flow_locate,flow_check}.py` 从 YgoPlayer 主仓同步：`phase X` 改为瞬时转阶段声明（花括号=`pre_steps` 转入前连锁，仅 chain/chain_pass/opp chain；平级步骤=该阶段行动）；`phase End`/`end` 分离，裸 `end` 自动展开为 `[phase End, end]`；`flow.auto` 移除（文本 `text_auto_removed` / canonical `auto_removed`，机械默认无条件）；`spsummon` 同时作为顶层原语与 effect 内宏；effect 内未展开宏在 validate 阶段拒绝；动态 entry/flow_continue 骨架保留 phase 上下文并支持 pre_steps 的上一阶段表面；链无块（`chain 卡名` / `opp chain 卡名`）与 `}` 前同行 chain 解析。

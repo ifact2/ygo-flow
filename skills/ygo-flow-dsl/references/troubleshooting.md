@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # troubleshooting — r9–r12 真实错误 → 根因 → 修正后可编译正文
 
-> 本册是 `ygo-flow-dsl` 的排错分册（load_skill id `ygo-flow-dsl-troubleshooting`）。案例取自 r9–r12 的 events/沙箱（the private reference records；取证副本 the private reference records、`r{9,10,11,12}-flowwork/`）。每个 `flow` 样例由 `the maintainers example verifier` 离线 compile 验证；`flow-bad` 样例断言必须报出指定错误码。
+> 本册是 `ygo-flow-dsl` 的排错分册（load_skill id `ygo-flow-dsl-troubleshooting`）。案例取自 r9–r12 的 events/沙箱（`the maintainers' internal notesygo-s1-round-{9,10,11,12}-20270101.md`；取证副本 `a local BYO fixture r{9,10,11,12}-events/`、`r{9,10,11,12}-flowwork/`）。每个 `flow` 样例由 `scripts/validate_examples.py` 离线 compile 验证；`flow-bad` 样例断言必须报出指定错误码。
 
 ## 按行号定位修改（2027-01-01 起：运行期/推演期错误也带文本行号）
 
@@ -66,7 +66,7 @@ end
 ```text
 [text_bad_positional]: select_card 的位置参数类型不对：'灰流丽' ｜ 片段: select_card 灰流丽
 ```
-**根因**：旧解析器只接受 `select_card [names]` 列表；模型写了 `select_card 灰流丽` 或 `select_card 76072561`。**2027-01-01 起支持单卡糖**：凡卡片数组处单张卡可省略列表，`select_card 灰流丽` / `select_card 76072561` 等价于 `select_card [灰流丽]` / `select_card [76072561]`；`select_card names=灰流丽`、`auto { select_card names=灰流丽; select_chain names=76072561 }`、条件 `if you_hand_names_any 灰流丽 { ... }` 同样支持。**多卡/候选优先级仍必须写列表**（`select_card 灰流丽 增殖的G` 仍报 `text_bad_positional`，消息提示写 `select_card [卡A, 卡B]`）；canonical/下游校验/序列化不变（输出规范化为列表），`count`/`zone`/`index`、`select_unselect_card` 映射照旧。
+**根因**：旧解析器只接受 `select_card [names]` 列表；模型写了 `select_card 灰流丽` 或 `select_card 76072561`。**2027-01-01 起支持单卡糖**：凡卡片数组处单张卡可省略列表，`select_card 灰流丽` / `select_card 76072561` 等价于 `select_card [灰流丽]` / `select_card [76072561]`；`select_card names=灰流丽`、条件 `if you_hand_names_any 灰流丽 { ... }` 同样支持（`auto {}` 已移除）。**多卡/候选优先级仍必须写列表**（`select_card 灰流丽 增殖的G` 仍报 `text_bad_positional`，消息提示写 `select_card [卡A, 卡B]`）；canonical/下游校验/序列化不变（输出规范化为列表），`count`/`zone`/`index`、`select_unselect_card` 映射照旧。
 
 **正例（编译通过）**：
 
@@ -106,9 +106,9 @@ effect {
 **根因（重要纠偏）**：`闪刀姬=零露` 就是该卡真名（cards.cdb id 76072561），**不是拼写错误**，不要改成 `闪刀姬-零露`（卡库查无此卡）。文本 DSL 的裸词遇到 `=` 会被当成 `key=value` 分隔符：在 `[...]` / `names=[]` 里报 `text_missing_value`，在动作头后报 `text_bad_positional`。
 
 **修法（2027-01-01 裁定：优先 card_id；`select_card` 已支持整数 names）**：
-- **首选**：`select_card [76072561]`、`select_card [76072561, "闪刀姬=零露"]`（整数元素=card_id 匹配，字符串=卡名，可混写、按优先顺序+补足）；`auto` 的 names= 同规则。动作头/普通卡操作直接写裸整数：`activate 76072561`、`summon 76072561`、`chain 76072561 { ... }`、`set_spell 12345`。
+- **首选**：`select_card [76072561]`、`select_card [76072561, "闪刀姬=零露"]`（整数元素=card_id 匹配，字符串=卡名，可混写、按优先顺序+补足）；（`auto {}` 已移除；不要写 auto）。动作头/普通卡操作直接写裸整数：`activate 76072561`、`summon 76072561`、`chain 76072561 { ... }`、`set_spell 12345`。
 - 等价写法：`select_card card_id=76072561 count=1 zone=extra`（不写数组）或引号卡名 `select_card ["闪刀姬=零露"] count=1 zone=extra`。
-- 备用卡名：特殊字符必须 JSON 双引号：`activate "闪刀姬=零露"`、`auto { select_chain names=["闪刀姬=零露"] }`。
+- 备用卡名：特殊字符必须 JSON 双引号：`activate "闪刀姬=零露"`、`chain names=["闪刀姬=零露"]`（`auto {}` 已移除）。
 - 模糊：`name_contains [零露]`（仍会按子串命中；同名多张再 `zone`/`index`）。
 - **解析器诊断（2027-01-01）**：`text_missing_value` 现在会直接提示“字符串/卡名含 = 等特殊字符请加双引号，或改用 card_id <数字>”；`text_bad_positional` 对 `activate X {` 提示换行 `effect {`，对裸 `=` 提示加引号/整数 card_id。
 
@@ -241,7 +241,7 @@ set_spell 98338152
 end
 ```
 
-**修正后（用 effect_yes 作为步骤，或把 yes 放进 auto）**：
+**修正后（用 effect_yes/effect_no 作为步骤；机械默认由执行层无条件处理，`auto {}` 已移除）**：
 
 <!-- dsl-example: {} -->
 ```flow
@@ -337,7 +337,7 @@ end
 
 <!-- dsl-example: {} -->
 ```flow
-# 修正：删掉多出的 select_card（燎里的触发选择由 auto.select_card 兜住或按契约另写）
+# 修正：删掉多出的 select_card（燎里的触发选择按契约写显式步骤，或由执行层机械默认兜住）
 summon 26077387
 activate 26077387
 effect { select_card card_id=63288573 count=1 zone=extra index=0 }
@@ -387,20 +387,21 @@ end
 
 `index` 只在需要挑具体副本时用；若只需要任意一张同名卡，`zone` + 名字/卡号即可，但 warning 还在时按提示消歧。运行期同 warning 会发 `flow_card_ref_ambiguous` 事件并取 offer 顺序第一个。
 
-## 案例 9（r11）`phase End { chain 雫空 ... }`：阶段锚点不会创造时点
+## 案例 9（r11）`phase End { chain 雫空 ... }`：阶段声明不会创造时点（历史案例）
+> **历史写法说明**：r11 时 `phase End { ... }` 曾被当作「在结束阶段内执行的容器」。2027-01-01 起 `phase X` 是瞬时转阶段声明：**阶段内连锁写 `phase X` 后平级 `chain`；花括号是转入 X 之前的连锁（pre_steps）**。本例的结论（不能虚构 End 阶段连锁窗口）仍然成立，写法已按新语义更新。
 **原始输出/事件**（r11 sky-20，`final.flow` 第 25 行；静态 warning + 运行期错误）：
 ```text
 flow_compile warnings: flow_after_end: [phase 内条件性步骤] 同一回合 end 之后不会再有你的 select_idle 决策，此步骤无法执行  (line 25, steps[5].steps[0], chain 闪刀姬-雫空)
 flow_compile error: step_no_legal_mapping: no legal offer maps to this step: explicit chain step does not map this chain window (line 25, snippet: chain 闪刀姬-雫空 {)
 ```
-**原计划（节选，旧写法；现行语法把 return unknown 放进 effect{}）**：`... set_spell 闪刀起动-连刀` 换行 `end` 换行 `phase End { chain 闪刀姬-雫空 { effect { select_card [...] 换行 return unknown } } }`。
-**根因**：`phase End` 只是执行锚点，不是“等到结束阶段就一定能连锁”；`end` 之后当前回合不会再给你 `select_idle`，而且 雫空 的检索/触发不在 End 阶段这个 chain 窗口（卡牌契约会给出真正的时点）。写了一个不会出现的连锁窗口 → `step_no_legal_mapping`。
+**原计划（节选，旧容器写法）**：`... set_spell 闪刀起动-连刀` 换行 `end` 换行 `phase End { chain 闪刀姬-雫空 { effect { select_card [...] 换行 return unknown } } }`。
+**根因**：`phase End` 只声明「进入结束阶段」这个时点，不是“等到结束阶段就一定能连锁”；`end` 之后当前回合不会再给你 `select_idle`，而且 雫空 的检索/触发不在 End 阶段这个 chain 窗口（卡牌契约会给出真正的时点）。写了一个不会出现的连锁窗口 → `step_no_legal_mapping`。（若按现行语法把「阶段内连锁」写成 `phase End` 后平级 `chain`，因为位置在 `end` 之后，仍会 `flow_after_end`；若写 `phase End { chain … }` 则花括号=转入 End 前的连锁，同样不是这个效果的正确时点。）
 
-**修正**：删掉错误的 `phase End` 块；按卡牌契约把触发效果写在它实际结算的 chain/effect 里（或让 auto 覆盖），流程在真实时点结束。
+**修正**：删掉错误的 End 阶段 chain；按卡牌契约把触发效果写在它实际结算的 chain/effect 里（机械默认由执行层无条件处理），流程在真实时点结束。
 
 <!-- dsl-example: {} -->
 ```flow
-# 修正方向：不虚构 End 阶段的 雫空 chain；触发效果按实际结算时点写（此处让 auto 覆盖常见结算）
+# 修正方向：不虚构 End 阶段的 雫空 chain；触发效果按实际结算时点写（此处落位由默认决策链/机械默认回答常见结算）
 activate 9726840
 effect {
   select_card card_id=34433770 count=1 zone=field
@@ -416,7 +417,7 @@ end
 - 尝试 2（sky-03 15:04:28）：`t8.flow` 第 15 行 `select_card [闪刀姬=零露] ...` → `text_missing_value`（案例 1）。教训：**卡名含 `=` 先改 card_id 或加引号**，不要重写整份；`activate`/`select_chain names=` 同理会触发。
 
 ## 案例 11（r12，2027-01-01）效果结算中断后续写以 `select_card` 开头 → `text_scope_violation`（「没头没尾」）
-**现场（r12 sky-12，session s-20270101-164644-0d35）**：16:47:16 的 flow `phase Draw { chain 绚岚之见神 { effect { option 0 / return unknown } } }` 在见神抽卡后合法未知截断；16:47:51 的 `flow_continue`（结算中断）之后，模型把续写文件写成文件头裸 `select_card`：
+**现场（r12 sky-12，session s-20270101-164644-0d35）**：16:47:16 的 flow 当时按旧容器语义把阶段内连锁写进 `phase Draw { … }` 的花括号（**旧语义下曾是正例**；2027-01-01 瞬时语义起花括号=转入 Draw 前的连锁 pre_steps，阶段内连锁应写 `phase Draw` 换行平级 `chain`，见下方修法示例），在见神抽卡后合法未知截断；16:47:51 的 `flow_continue`（结算中断）之后，模型把续写文件写成文件头裸 `select_card`：
 
 <!-- dsl-example: {"expect_error": "text_scope_violation"} -->
 ```flow-bad
@@ -437,12 +438,11 @@ end
 <!-- dsl-example: {"resume": true, "entry": "select_card id:34433770", "allow_short": true} -->
 ```flow
 # ygo-flow-text/3.0
-phase Draw {
-  chain 20508881 {                       # 绚岚之见神（模板正文：纯计划，不写 resume）
-    effect {
-      option 0
-      select_card card_id=34433770 count=1   # 续写：回答当前 select_card prompt
-    }
+phase Draw
+chain 20508881 {                       # 绚岚之见神（模板正文：纯计划，不写 resume；chain 与 phase 平级=阶段内连锁）
+  effect {
+    option 0
+    select_card card_id=34433770 count=1   # 续写：回答当前 select_card prompt
   }
 }
 ```

@@ -1,10 +1,10 @@
 <!-- SPDX-License-Identifier: MIT -->
 # asset-reuse — 库 flow 读取、直接 ref、副本小改与动态 entry
 
-> 本册是 `ygo-flow-dsl` 的资产复用分册（load_skill id `ygo-flow-dsl-assets`）。样例由 `the maintainers example verifier` 离线 compile 验证；真实复用证据见 r11 报告（the private reference records）。
+> 本册是 `ygo-flow-dsl` 的资产复用分册（load_skill id `ygo-flow-dsl-assets`）。样例由 `scripts/validate_examples.py` 离线 compile 验证；真实复用证据见 r11 报告（`the maintainers' internal notesygo-s1-round-11-20270101.md`）。
 
 ## 1. 资产与 ref
-- 留存 flow 是**只读资产**（P6 库优先，其次内置 `ygo_flow/flows/*.json`）；**不会自动安装/注入**。是否用、用哪份由你显式提交。
+- 留存 flow 是**只读资产**（宿主 flow 库优先，其次内置 `host flow assets`）；**不会自动安装/注入**。是否用、用哪份由你显式提交。
 - `flow_tool library_list`：列出当前 deck 可用的库 flow（ref、id、描述、关键动作等）。
 - `flow_tool library_read {"ref":"library:<deck>/<id>"}`：返回正文 `text`、是否缺卡的 `missing_cards`、`diff`/`diff_text`（缺卡与需删/换的步骤；flow 前序 select 检索得到的卡不算缺卡）。
 - 提交用 `flow_file`：`"library:<deck>"`（内置卡组默认 flow）或 `"library:<deck>/<id>"`（库 flow）；提交后仍按普通 compile/dryrun/install 校验。
@@ -17,6 +17,11 @@
 | 缺卡或需要删/换 1-2 步 | 先 `library_read` 看 `diff`/`diff_text`；`flow_tool write` 带 `from_library` 复制到沙箱副本；最小改动后 compile/dryrun 提交副本 | 复制副本，只改缺的 1-2 步 |
 
 **禁止从零重写已验证主干**；**不要改库里的模板**；**不要给库模板正文塞 resume**（模板带 resume 元数据会被拒 `resume_dynamic_only`；文本手写 resume 报 `text_resume_dynamic_only`）。
+
+### 2.1 def 片段复用（2027-01-02，引用非复制）
+- 库资产可含 `def` 子 flow（目录列 `def_names`）。在自己主 flow 里 `call lib:<deck>/<flow_id>/<def_name>` 嵌一个 phase 内片段——**源文件只含 call 一行，库文本原封不动**（最新 active，无 revision；deprecated 报 `lib_def_unavailable`）。
+- 本局自己写的 def：`call local:<name>`（会话级注册表，编译成功即注册，跨文件整局可用）。
+- 与整文件复用分工：整回合线 = `library:<deck>/<id>` 执行整个文件；片段 = `call lib:.../<def>`；要改编才 `from_library` 复制副本。主 flow 不可被 call。详见 `subflows-and-control.md`。
 
 ## 3. 工具调用形
 ```json

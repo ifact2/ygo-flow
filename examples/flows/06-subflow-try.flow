@@ -1,0 +1,11 @@
+# ygo-flow-text/3.0
+# @intent: 子 flow def/call 与可选 try 的教学示例
+# @cards: 14558127
+# @kind: line
+# @requires: 主要阶段，对方有效果发动时可选择连锁
+def negate {
+  chain 14558127 { effect { select_card [14558127] count=1 } }
+}
+phase Main1
+try call local:negate
+end

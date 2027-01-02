@@ -66,7 +66,10 @@ python tools/card_contract_extractor/build_card_contracts.py --ygopro-dir /path/
 | `extractor` | `name` / `version` |
 | `extraction` | `status`（`complete` / `partial` / `unknown`）、`notes`、`effects_found`、`register_calls`、`unresolved` |
 | `chain` | 按卡种/效果类型给出的 `speed`（1/2/3）、`can_chain`、`note` |
-| `timings[]` | 每个效果的时点：`effect`（`e1`…）、`mode`（`activation` / `ignition` / `quick_forced` / `quick_optional` / `trigger_forced` / `trigger_optional` / `continuous` / `static` / `actions`）、`events`/`phases`/`hint_timings`（`EVENT_*` / `PHASE_*` / `TIMING_*` token）、`property_flags`、`range`、`forced`、`text`、`set_code_raw`、`line`、`cloned_from`、`cost`、`prompts`、`summary` |
+| `timings[]` | 每个效果的时点：`effect`（`e1`…）、`mode`（`activation` / `ignition` / `quick_forced` / `quick_optional` / `trigger_forced` / `trigger_optional` / `continuous` / `static` / `actions`）、`events`/`phases`/`hint_timings`（`EVENT_*` / `PHASE_*` / `TIMING_*` token）、`property_flags`、`range`、`forced`、`text`、`set_code_raw`、`line`、`cloned_from`、`cost`、`prompts`、`summary`、`description`（`SetDescription` 表达式/desc/offset/kind/quality）与可选 `spsummon` 元数据 |
+| `branches[]` | 条件分支摘要（`normal` 是否、分支标签、条件摘要）；对应 prompt 会带 `branch`/`branch_path`/`branch_condition` |
+| `spsummon` | 效果特殊召唤 prompt 摘要：`target_prompts`、`place_prompts`、`effects` |
+| `effect_numbers` | `ygo-card-effect-numbers/1`：`numbers{序号: {desc, desc_offset, desc_expr, mode, forced, lua_effect, ...}}`、`conflicts[]`、`unmapped[]`；仅根据 `SetDescription(aux.Stringid(...))` 偏移生成，不猜顺序 |
 | `cost{eN}` | `has_cost`、`actions`（解放/丢弃手牌/送去墓地/支付LP/取除超量素材…）、`prompts`（cost 阶段会问的选择）、`raw`、`selection`、`note` |
 | `prompts[]` | 每个由脚本发出的选择提示，见下表 |
 | `summary[]` | 人类可读的中文摘要行（每效果一行） |
@@ -87,6 +90,8 @@ python tools/card_contract_extractor/build_card_contracts.py --ygopro-dir /path/
 | `kind` | 细分类，如 `matching`、`target`、`same_count`、`select_sub_group` |
 | `flow_supported` | 本提取器版本的**静态提示**；以你使用的 ygo-flow 版本与真实引擎为准 |
 | `note` | 说明文本 |
+| `implicit` | 隐式 `select_place`（可选落位；如特召后引擎可能询问） |
+| `special_summon_target` / `special_summon_place` | `spsummon` 宏辅助：效果特召目标/落位 prompt 标记 |
 
 关于 `select_unselect_card`：引擎对 `aux.SelectSameCount` / `SelectSubGroup` 发出的是 `select_unselect_card`。当前 ygo-flow 3.0 用现有 **`select_card` 步骤**回答该 prompt（运行时按目标卡逐张 toggle→finish，不新增 op），因此提取器把这类 prompt 标为 `flow_supported: true` 并给出说明；实际支持情况以你使用的 ygo-flow 版本与引擎为准。
 
@@ -128,7 +133,7 @@ python tools/card_contract_extractor/build_card_contracts.py --ygopro-dir /path/
 python -m unittest tests.test_card_contract_extractor -v
 ```
 
-公开测试在临时目录生成虚构的 `cards.cdb` 与 Lua 脚本（含 activation / ignition / trigger / Clone / select_yesno / select_option / SelectSameCount / SelectSubGroup 等路径），覆盖提取、索引、卡组选择、校准合并、错误退出与输出确定性。真实卡库的端到端验证只在私有环境按使用者自己的数据运行，证据不随仓库分发。
+公开测试在临时目录生成虚构的 `cards.cdb` 与 Lua 脚本（含 activation / ignition / trigger / Clone / select_yesno / select_option / SelectSameCount / SelectSubGroup / `SetDescription(aux.Stringid)` 序号与冲突/未映射等路径），覆盖提取、索引、卡组选择、校准合并、错误退出、输出确定性与 `effect_numbers`/`spsummon` 元数据。真实卡库的端到端验证只在使用者自己的本地环境按真实数据运行，证据不随仓库分发。
 
 ## 8. 与 ygo-flow / ygo-flow-dryrun 的关系
 

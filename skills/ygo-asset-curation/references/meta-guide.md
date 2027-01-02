@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # meta 补写指南（分册）
 
-读本册的时机：要给 flow 写/补头注释、给经验脚本补 META，或校验报 `text_meta_*` / `E_FLOW_META_*` / META 不完整时。
+读本册的时机：要给 flow 写/补头注释、给策略脚本补 META，或校验报 `text_meta_*` / `E_FLOW_META_*` / META 不完整时。
 
 ## 1. flow 头注释（文档头）
 位置：flow 文件第一条执行语句之前的连续注释块，每行 `# @key: value`；写明后必须完整合法（soft 规则：不写=untagged，仍可运行/晋升，但不能按卡/轴精准命中）。
@@ -22,6 +22,10 @@
 # @axis: <axis_id>
 # @when: {"phase_in": ["Main1"]}
 
+auto {
+  select_card count=min
+}
+
 activate <检索源卡号>
 effect {
   select_card <核心动点卡号> count=1
@@ -37,12 +41,12 @@ JSON 顶层 `meta` 用 schema `ygo-flow-meta/1`；字段与头注释同源（int
 ## 3. 补 meta 的操作顺序
 1. 先确认功能/前提/触发窗口（从正文与 review 证据读），不要凭猜测写。
 2. 在 work 文件头注释写好字段（或对现有 JSON 库文件补 `meta`）。
-3. 校验 flow（compile/dryrun）与 meta：集成方的批量校验工具 `validate_asset_meta --state-dir <revision目录> --require-meta`（对旧存量先不加 `--require-meta` 看 untagged 数量）。
-4. 需要批量补存量：离线的 `backfill_flow_metadata --state-dir <rev> --write`（只补无 meta、不覆盖已有、写后校验；先 `--report/--check` 看草案）。
+3. 校验 flow（compile/dryrun）与 meta：`python scripts/validate_asset_meta.py --state-dir <revision目录> --require-meta`（对旧存量先不加 `--require-meta` 看 untagged 数量）。
+4. 需要批量补存量：离线 `python scripts/backfill_flow_metadata.py --state-dir <rev> --write`（只补无 meta、不覆盖已有、写后校验；先 `--report/--check` 看草案）。
 5. 复盘里把补过 meta 的更新以 `replace` 提交（新内容带 meta）；新 flow 走 `promote_from_work`。
 
-## 4. 经验脚本 META 最小集
-`META` 是模块级字典，至少：`id`（=文件名去 .py）、`axis`（=轴目录名；general 可省略/None）、`kind`、`mode`（`decision` 或 `deferred`）、`autopilot`（bool）、`prompts`（可接受的 prompt 列表）、`when`（前提）、`trigger`（触发说明）、`claim`（经验原文）、`source`（来源 review/迁移）、`handling`（决策动作说明）。可执行脚本还必须有 `evaluate(ctx)`；deferred 脚本加 `executable=False, reason, destination`。
+## 4. 策略脚本 META 最小集
+`META` 是模块级字典，至少：`id`（=文件名去 .py）、`axis`（=轴目录名；general 可省略/None）、`kind`、`mode`（`decision` 或 `deferred`）、`auto宿主策略层`（bool）、`prompts`（可接受的 prompt 列表）、`when`（前提）、`trigger`（触发说明）、`claim`（经验原文）、`source`（来源 review/迁移）、`handling`（决策动作说明）。可执行脚本还必须有 `evaluate(ctx)`；deferred 脚本加 `executable=False, reason, destination`。
 
 经验示例（示意；不要把占位当真实卡）：
 ```python
@@ -50,7 +54,7 @@ META = {
     'id': 'exp.review.example-avoid-line',
     'axis': 'general',
     'kind': 'pitfall',
-    'mode': 'decision', 'autopilot': False,
+    'mode': 'decision', 'auto宿主策略层': False,
     'prompts': ['select_chain'],
     'when': {'prompt_in': ['select_chain'], 'phase_in': ['End'], 'turn_player': 'you'},
     'trigger': '结束阶段自己连锁窗口',

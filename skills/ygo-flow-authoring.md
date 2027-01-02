@@ -196,7 +196,7 @@
 
 ### 10.2 `chain` = 发动效果（引擎窗口由执行层适配）
 
-- `chain <卡> { effect { ... } }` 表达“发动这张卡的效果”。引擎可能推 `select_chain`，也可能推 `select_effect_yn` / `select_yesno`（`params.card` 指向这张卡）：对同一张卡的 yn 窗口，`chain` 隐含 `yes`，且显式 `chain` 优先于 `auto.select_effect_yn`。
+- `chain <卡> { effect { ... } }` 表达“发动这张卡的效果”。引擎可能推 `select_chain`，也可能推 `select_effect_yn` / `select_yesno`（`params.card` 指向这张卡）：对同一张卡的 yn 窗口，`chain` 隐含 `yes`。（as of 2027-01-02：`auto {}` 已移除，下文提到的 `auto.select_effect_yn` 只是历史写法；见 §11。）
 - `chain <卡> { }`（空块）只表示发动、不写显式结算步骤（`effect { }` 可省略，由引擎/默认链处理）；要表示不发动登场诱发，用 `chain_pass`，或在 `spsummon` 宏里写空块/`pass`/`effect_no`。不要为登场诱发写 `effect_yes` / `effect_no` 教学步骤（其它 y/n 窗口仍可用基础步骤）。
 - 未写连锁的己方连锁窗口由执行层按“不连锁”处理；想明确不连锁可写 `chain_pass`。
 
@@ -228,3 +228,30 @@ effect {
 - 逐行动结算：activate / summon / spsummon 的后续 `select_*` 步骤写在对应动作的 `effect {}` / `cost {}`（或块内控制流）；顶层/phase 直接层裸写结算步骤报 `text_scope_violation`。每个动作都必须推进到结算完成，或合法未知截断。
 - 错误信息带 1-based 行号、列、片段与原因（`line` / `column` / `snippet` / `reason` / `code` / `step` / `path`）；runtime 与 dryrun 摘要也保留这些字段。
 
+
+## 11. 2027-01-02 增补：effect=N、子 flow/控制流、唯一 select=assert
+
+> 与 §0–§10 冲突处，以 `skills/ygo-flow-dsl/`、`docs/flow-text-3.0.md`、`docs/subflows-and-control.md` 为准。`auto {}` 已移除（任何位置写 `auto` 报 `text_auto_removed`），机械默认由执行层无条件处理；手写 `resume` 仍关闭，续写用动态 entry。
+
+### 11.1 同卡多效果：`chain 卡名 effect=N`
+
+- `effect=N` 是**卡文序号①②③**（1-based），不是 offer 顺序/index/desc；如 `chain "卡名" effect=2 { effect { ... } }` 表示该卡卡文第②个效果。
+- 它与 `index`/`desc_contains`/`offer` 互斥（`effect_selector_conflict`）；必须写卡名或卡号（`effect_selector_card_required`）。专家选择器 `desc_contains="desc=<数字>"` / `index=N` 仍可用；`option` 不是效果选择器。
+- 契约缺失/旧/冲突/未映射分别报 `effect_number_contract_missing` / `effect_number_contract_stale` / `effect_number_conflict` / `effect_number_missing`，都带 1-based 行号。契约数据由提取器本地生成（BYO），放到 `YGO_CARD_CONTRACTS_DIR`（默认 `./card_contracts`）。
+- 运行期/dryrun 按 `effect_desc` 过滤 offer，绝不回退到第一个 offer；未选中的其他效果 yn 窗口由计划主动答 no（`plan_effect_no`）。
+
+### 11.2 子 flow `def`/`call` 与控制流 `try`/`any`
+
+- `def <name> { ... }` 只能文件顶层、限定单一 phase（禁 phase/opp phase/end）；`call local:<name>` 走本局会话 def 注册表（同文件 def 直接可用）；`call lib:<deck>/<flow_id>/<def_name>` 走库中最新 active 资产。主 flow 不可被 call；无参数；环/深度 8/体量 2048 有独立错误码。def-only 文件不能当主 flow 执行。
+- `try call local:x`（可选，不可行跳过）；`any { call local:a; call local:b }`（按顺序取第一个可行，全不可行才中断）；`try any { ... }` 可选优先级选择。try/any 只能写在计划层，不能写进 chain/effect/cost 结算作用域（`text_control_scope`）。
+- 可行性由 compile + 真实引擎 dryrun 仲裁；会话 def 注册表、库解析器与 `probe_fn` 是宿主集成点，公开包 `flow_subflow`/`flow_control` 提供纯逻辑。详见 `docs/subflows-and-control.md`。
+
+### 11.3 唯一/强制 select = assert、动作无 chain、未声明 yn=no
+
+- 唯一/强制窗口（单合法候选、唯一 option、只有 yes/no、唯一 position）的 select 步骤可省略；写了=断言：引擎自动结算或被 forced/机械层代答都视为满足并继续（`select_assert`），多 offer 绝不跳过。
+- 动作步（activate/summon/spsummon/set_*/attack 等）没写 `chain`：该动作结算期间的 `select_chain` 窗口机械 pass（forced 取首个 forced），不问 LLM。
+- 活跃 flow 未声明的可选 `select_effect_yn`：计划主动答 no（`auto=plan_effect_no`）；无活跃 flow 覆盖的 yn 窗口才机械默认 yes；`select_yesno` 默认 yes 不变。`select_unselect_card` 仍由 `select_card` 步骤回答，不新增 op。
+
+### 11.4 动态 entry 骨架强化
+
+- entry 的 `id:<n>` 定位器也匹配裸整数糖 `names=[<n>]`；`entry` 必须用正向在飞证据（活动 flow `open_actions`、`obs.chain`、`params.card`、本局执行回执）核对，历史已结算回执不能冒充在飞；【决策上下文】/骨架显示区分 phase 锚点与动作骨架。

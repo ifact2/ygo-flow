@@ -1,7 +1,9 @@
 <!-- SPDX-License-Identifier: MIT -->
 # control-flow — 分支、循环、环境变量、断言与阶段锚定
 
-> 本册是 `ygo-flow-dsl` 的控制流分册（load_skill id `ygo-flow-dsl-control`）。样例由 `the maintainers example verifier` 离线 compile 验证。条件只读当前 observation，不是安装条件（安装/运行条件归经验脚本）。
+> 本册是 `ygo-flow-dsl` 的控制流分册（load_skill id `ygo-flow-dsl-control`）。样例由 `scripts/validate_examples.py` 离线 compile 验证。条件只读当前 observation，不是安装条件（安装/运行条件归策略脚本）。
+>
+> **2027-01-02 新增控制流三原语 `call`/`try`/`any`（+ `try any`）与子 flow `def`**：引擎 dryrun 仲裁可行性（call 必须/try 可选跳过/any 挑第一可行），见分册 `subflows-and-control.md`（load_skill id `ygo-flow-dsl-subflows`）。if 是模型声明条件；try/any 把「能不能做」交给引擎。
 
 ## 1. `if` / `else`
 文本：`if <条件> { <步骤> } else { <步骤> }`（`else` 可省）。条件在**执行到该步时**求值；`if` 是执行分支，不是安装条件。
@@ -114,40 +116,39 @@ end
 - 数值：`{"stat":"opponent_lp_delta","cmp":"lt","value":0}`；stat 清单与 `_delta` 见 syntax 册 §7。
 - 卡区：`{"side":"opponent","zone":"monster_zones","card_id":9726840,"exists":true}` / `"count":{"cmp":"gte","value":1}`；`card` 卡名 / `name_contains` 可用。
 - 组合：`{"all":[...]}` / `{"any":[...]}` / `{"not":{...}}`。
-- 攻击后若有 `select_card` 等结算提示，先让 `auto`/follow 清空它，assert 在提示被回答后才评估；否则可能误报。
+- 攻击后若有 `select_card` 等结算提示，先写 follow/后续步骤（或依赖执行层机械默认）清空它，assert 在提示被回答后才评估；否则可能误报。
 - 确定不成立：compile/dryrun `assert_failed`（带行号、期望/实际），按行改计划或前提；**不要删断言掩盖错误**。未知在乐观 dryrun 记为 assumptions（`type=assert_unknown`），运行期按不成立中断。
 
-## 8. 阶段锚定 `phase` / `opp phase`
-- `phase <name> { ... }`：name ∈ `Draw` / `Standby` / `Main1` / `Battle` / `Main2` / `End`（大小写不敏感）；**只能写在顶层语句序列**（不能嵌进 if/while/branch/scope/chain/activate）。
-- phase 头是**执行锚点，不是安装条件**；头不消耗 prompt，块内首步回答当前 prompt。匹配 = 当前回合方是我方 + `obs.phase` 命中（Battle 覆盖 BattleStart/BattleStep/Damage/DamageCal/Battle）+ 当前 prompt 是该阶段决策面（Draw/Standby/End→`select_chain`；Main1/Main2→`select_idle`；Battle→`select_battle`/`select_chain`）。
-- 严格顺序：锚前的中间 prompt 必须由前序块/`flow.auto`/policy 覆盖，否则 `phase_anchor_not_matched` 中断→replan（不会自动等待/跳过）。
-- 已承诺结构：phase 块内带卡 `chain 卡名 { ... }`（非 chain_pass）或动作 op 才算；只有 `pass`/`chain_pass`/纯提示仍算 trivial → 己方回合 `single_step_flow` 拒绝。空块 `empty_phase_block`、非法名 `phase_name_invalid`、非顶层 `phase_not_allowed_here`。
+## 8. 阶段语义 `phase` / `opp phase`（瞬时声明）
+- `phase <name>`（name ∈ `Draw` / `Standby` / `Main1` / `Battle` / `Main2` / `End`，大小写不敏感）是**瞬时转阶段声明/时间点，不是容器**：转入后要做的事写成 `phase` 之后的**平级步骤**；`phase X` 无块=只声明转阶段、不做任何事。只能写**顶层语句序列**（不能嵌进 if/while/branch/scope/chain/activate）。
+- `phase X { ... }` 花括号 = **转入 X 之前的连锁（pre_steps）**，只能写 `chain` / `chain_pass` / `opp chain`（阶段内行动写平级，否则 `phase_pre_stmt_invalid`；写提示步骤报 `text_scope_violation`）。**若当前已在 X 或已过 X，`phase X { chain … }` 的 pre_steps 窗口已错过（`phase_pre_window_missed`）；阶段内连锁必须写 `phase X` 后平级 `chain 卡名 { … }`**。
+- phase 头是**执行锚点，不是安装条件**；执行=等待引擎 `obs.phase` 确认（Draw/Standby/Main1 引擎自动；Battle/Main2/End 在允许的 select_idle/select_battle 用 battle/mp2/end offer 转入）。当前已在 X 直接确认不报错；目标阶段已过报 `phase_already_passed`，不能从此处转入报 `phase_transition_unavailable`；等待期间的中间 select_chain 由机械 pass 处理、flow 保持 active（不会因等待而中断）。
+- 已承诺结构：`phase` 之后的平级带卡 `chain 卡名 { ... }`（非 chain_pass）或动作 op（或 pre_steps 里的 chain）才算；只有 `pass`/`chain_pass`/纯提示仍算 trivial → `single_step_flow` 拒绝。非法名 `phase_name_invalid`、非顶层 `phase_not_allowed_here`。
 - 锚定内带卡 chain 也按逐行动结算：真实 dryrun 必须证明结算完成或合法未知截断（`return unknown` 写在产生未知的 effect{} 内最后一行）。
-- `opp phase <name> on_mismatch=skip|interrupt { ... }`（`on_mismatch` 可省，默认 skip）：匹配**对方进入该阶段**时点（对手回合，obs-diff `phase_enter`）；dryrun 驱动对方转阶段，运行期只匹配、只执行我方步骤。**不要写方括号**；实际语法就是 `opp phase Battle on_mismatch=interrupt { ... }`。
+- `opp phase <name> on_mismatch=skip|interrupt { ... }`（`on_mismatch` 可省，默认 skip）：同样是瞬时转阶段声明——头确认=对方回合 obs.phase 命中该阶段（不再依赖 `phase_enter` 事件）；花括号=对手进入该阶段前我方的连锁（在之前阶段的 select_chain 窗口执行）；平级步骤=对手进入后我们的行动。dryrun 驱动对方转阶段，运行期只匹配、只执行我方步骤。**不要写方括号**；实际语法就是 `opp phase Battle on_mismatch=interrupt { ... }`。
 
 <!-- dsl-example: {} -->
 ```flow
 # ygo-flow-text/3.0
-phase Draw {
-  chain 20508881 {                       # 绚岚之见神
-    effect {
-      option 0
-      return unknown
-    }
+phase Draw
+chain 20508881 {                       # 绚岚之见神
+  effect {
+    option 0
+    return unknown
   }
 }
 ```
 
-<!-- dsl-example: {} -->
+<!-- dsl-example: {"pre_steps": true} -->
 ```flow
-# 对方从主要阶段进入战斗阶段时，我方交 灰流丽
+# 对方从主要阶段进入战斗阶段前，我方交 灰流丽（花括号=转入前我方的连锁）
 opp phase Battle on_mismatch=interrupt {
   chain 14558127 { }                     # 灰流丽
 }
 ```
 
-- flow 文件不写 `resume`（手写渠道已停用；phase 块内也不写）。续写用提交层动态 entry（见 resume 册）。`phase` 头把 `phase <name>` 计入 skeleton。
-- `phase` 块内不要写下一回合的动作；`end` 之后同回合不会再回到 select_idle，`flow_after_end` 会报/告警。
+- flow 文件不写 `resume`（手写渠道已停用；phase 花括号内也不写）。续写用提交层动态 entry（见 resume 册）。`phase` 头把 `phase <name>` 计入 skeleton。
+- `phase` 之后的平级步骤不要写下一回合的动作；`end` 之后同回合不会再回到 select_idle，`flow_after_end` 会报/告警。
 
 ## 9. 控制流常见错误
 | 错误 | 原因 | 修法 |
@@ -156,7 +157,9 @@ opp phase Battle on_mismatch=interrupt {
 | `text_missing_condition` | `if { ... }` / `while max_iters=...` 缺条件 | 写条件表达式 |
 | `while` 缺 `max_iters` | 语法要求安全帽 | 加 `max_iters=N`（1..20） |
 | `phase_not_allowed_here` | phase 写在 if/chain 等块内 | 移到顶层语句序列 |
-| `empty_phase_block` | `phase X { }` 或只有注释（phase 直接层写 return unknown 会先报 `text_scope_violation`） | 块内至少放带卡 chain 或动作 op；return unknown 写进 chain 的 effect{} |
-| `phase_anchor_not_matched` | 锚前有中间 prompt 没被前序块/auto/policy 覆盖，或阶段决策面不对 | 先覆盖前序 prompt；确认当前回合/阶段；必要时改用普通步骤/dryrun 验证 |
-| `single_step_flow`（phase 内） | phase 块只有 pass/chain_pass/纯提示 | 换带卡 chain 或动作 op；或不要用 phase 包装单步 |
+| `phase_pre_stmt_invalid` | `phase X { ... }` 花括号里写了阶段内行动/提示步骤 | 花括号只放转入 X 之前的连锁（chain/chain_pass/opp chain）；阶段内行动写成 `phase X` 之后的平级步骤 |
+| `phase_pre_window_missed` | 当前已在 X 或已过 X，`phase X { chain … }` 的 pre_steps 窗口已错过 | 阶段内连锁改写成 `phase X` 后平级 `chain 卡名 { … }`；pre_steps 只用于转入前 |
+| `phase_already_passed` / `phase_transition_unavailable` | 目标阶段已过 / 当前不能从此处转入目标阶段 | 按真实 obs.phase 调整阶段顺序；不要跳回已过阶段 |
+| `text_scope_violation`（phase 花括号内） | 在 `phase X { ... }` 直接层写提示步骤/return unknown | 提示步骤写进 chain 的 effect{}；阶段内行动写平级 |
+| `single_step_flow`（phase 后） | phase 之后只有 pass/chain_pass/纯提示，没有带卡 chain/动作 op | 写平级带卡 `chain` 或动作 op |
 | `assert_failed` | 断言与真实状态不符 | 按期望/实际修计划/前提，不要删断言 |

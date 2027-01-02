@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # flow 资产整理规则（分册）
 
-读本册的时机：复盘里要决定某个 work flow 该 `promote_from_work`、`replace`、`deprecate`、`delete`，或发现两个 flow 功能重叠时。主册原则见 `../SKILL.md`；语法细节见 `ygo-flow-dsl`；字段白名单以集成方的 review prompt 与 review validator 为准。
+读本册的时机：复盘里要决定某个 work flow 该 `promote_from_work`、`replace`、`deprecate`、`delete`，或发现两个 flow 功能重叠时。主册原则见 `../SKILL.md`；语法细节见 `ygo-flow-dsl`；字段白名单以 `knowledge/p6/prompts/review-v1.system.txt` 与 `the integrating host's p6/review_validate.py` 为准。
 
 ## 1. flow 的唯一身份
 一个 flow 资产的唯一身份 = **功能/意图**（`@intent`）+ **触发时机/窗口**（`@when`/命令 prompt）+ **前提**（`@requires`）+ **关联卡**（`@cards`）+ **kind**（`line`/`card_template`/`response`）。
@@ -60,3 +60,11 @@
 - 废弃：`asset_actions` 项 `{kind:"flow", id, action:"deprecate", reason, replaced_by?}`。
 - 恢复：`{kind:"flow", id, action:"restore", reason}`。
 字段白名单与上限（routine ≤2 flow_candidates、asset_actions ≤6）以 review prompt/validator 为准；不要写 `notes` 数组、`evidence_note` 等未列字段。
+
+## 9. 子 flow def 资产（2027-01-02，RFC 20270102 §4）
+- **def 容器晋升**：work 文件顶层可写 `def <name> { ... }`（phase 内片段，禁 phase/end）。`promote_from_work` 整文件晋升（defs 随 doc 落库，index 缓存 `def_names`；`meta.kind=card_template` 既有 kind，不新增候选类型）。只有 def、主 flow 为薄示例或空 steps 的 def 容器文件也可晋升；作主 flow 提交仍受 `single_step_flow` 门（def 容器不能当主 flow 执行）。
+- **lib 引用非复制**：晋升后库资产可被 `call lib:<deck>/<flow_id>/<def_name>` 引用（源文件不含被调者文本，库资产原封不动）；整文件执行仍用 `flow_file:"library:<deck>/<id>"`。主 flow 不可被 call（call 必须指名 def；两段 `lib:<deck>/<id>` 报 `lib_ref_missing_def`）。deprecated/retired 资产的 def 不可 call（`lib_def_unavailable`）；deprecate/restore 作用于整资产（含 defs）。
+- **def 判重**：def 是片段，身份同样按功能/意图 + `@cards` + 前提判定。同 deck 内功能重复的 def → 保留更通用/已验证的一份，其余随整资产 `replace`/`deprecate`（def 不单独走候选类型，随所属文件整理）。不要把同一 def 复制到多个文件再各自 promote。
+- **def 示例（新瞬时 phase 语义，禁 auto {}/旧 phase 容器）**：顶层 `def negate { chain 灰流丽 { effect { select_card [灰流丽] } } }`；主 flow 写 `phase Main1` 换行平级 `call local:negate` 再 `end`。跨文件/库复用写 `call lib:<deck>/<id>/<def>`。语法细节见 `ygo-flow-dsl`。
+- **经验生成实例不晋升（generator_asset）**：`source=exp_script` 或带 `generated_by` 标记的 flow 实例是生成器资产（存生成器不存实例），**不得** `promote_from_archive`/`promote_from_work`/`replace` 进库；宿主 validator 应以 `exp_generated_not_promotable` 拒绝整单（公开 `flow_library` 不实现该策略规则）。【本局 flow 归档清单】把这类实例标 `generator_asset`（non-promotable）。要泛化某次生成的具体 flow → 修改/新增策略脚本（`experience_candidates` 既有路），不要晋升实例。
+- **复用统计**：lib def call 执行计入 `ygo-asset-reuse/1` 的 `executed.library_def_call`（按资产聚合，informational 不入 gate）；资产 stats uses/completed/interrupted 既有口径扩展到 def 调用。不手填这些数字。
