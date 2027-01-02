@@ -2,6 +2,13 @@
 
 本仓库的变更记录。仓库处于**高频开发状态**：main 直推、无版本化发布、无稳定性保证；API/DSL 可能随时变化。
 
+## 2027-01-02 — 后端适配器契约（HAL/1）定稿：公开 spec + 参考归一化骨架 + 合成 golden
+
+- 新增 `docs/contract/ygo-hal-1.md`：公开、自包含、引擎/传输无关的 `ygo-hal/1` 定稿规格（七要素：结构化 offer `ygo-hal-offer/1`、per-backend 效果标识 dialect `ygo-card-effect-numbers/2`、状态句柄 `ygo-hal-state/1` 与 `live_heap`/`clone`/`replay_seed`/`none` 四档、能力描述符 `ygo-hal-capabilities/1` 与一致性等级 C0/C1/C2、golden 套件 `ygo-hal-golden/1` Tier A/B、传输无关 batch-dryrun/interactive、prompt 归一化 21 个冻结 canonical 名与 1:N 序列状态机）。v1 裁定：offer 顶层 flat additive；dialect id 由维护者分配（`ocgcore-fluoro`/`ocgcore-ignis`/`rust-port`）；`select_sum` 保持独立；`/2` envelope additive 双接受；v1 只要求 `batch-dryrun`；合成-only golden 先行、真实卡 BYO 后补、Tier A 仅 lineage 后端 C2 强制。
+- 新增 `ygo_flow/hal/`（**新原创 MIT 骨架，纯标准库，不接入运行期**；`ygo_flow` 其他模块不 import 它）：`vocabulary`（冻结词表/schema）、`offers`（结构化 offer 归一化；label 永不解析；`offer_name`/`offer_atk`/`desc_contains_matches`/`direct_only_matches`）、`prompts`（PromptView + `PromptDialectTable`/`SequenceRule`/`PromptNormalizer` 1:N 状态机 + reference ocgcore/fluoro 表）、`dialects`（维护者分配的 dialect 注册表、`resolve_effect` /1+/2、`decorate_flow` 只改传输副本、`canonical_sha256`）、`capabilities`（描述符校验、协商含显式降级、C0/C1/C2 判定）、`state`（句柄构造/校验：pin、sha256、context、pending、`replay_seed` unverified、`/1` 字段映射）、`golden`（套件校验、Tier A/B 比对、`run_golden_suite`、`golden_report`）。
+- 新增合成 golden fixture `tests/hal_fixtures/synthetic_golden.json`（虚构卡/卡号/字节/构建；Tier A 字节流 + Tier B 决策 + 一个显式 `known_failure`）与 63 个离线合成测试（`tests/test_hal_offers_prompts_20270102.py` 22、`tests/test_hal_dialects_caps_state_20270102.py` 29、`tests/test_hal_golden_20270102.py` 12）；公开全套 **212 tests OK**（原 149），无网络/无引擎/无卡数据。Clean-room 守卫测试确认新公开产物不含私有路径/项目名/内部财务 token/真实卡号，且 `ygo_flow` 运行期模块不 import `ygo_flow.hal`。
+- 说明：HAL/1 运行期接线（结构化 offer 双发与消费者切换、effect dialect /2、状态句柄 envelope、capabilities 握手、golden 运行化）不在本仓库本批次内；本仓库只交付定稿规格、参考骨架与合成套件。
+
 ## 2027-01-02 — 首页 README 精简重构：简述/示例/数据（更新历史迁入本文件）
 
 - 重写首页 README：**顶部强制声明横幅逐字保留**（高频开发警告、代码状态、宿主边界、非官方声明、English brief；与重构前 `HEAD:README.md` 字节级一致），横幅下方收束为 **简述 / 示例 / 数据** 三节，让读者 1 分钟内判断是否需要本仓库。

@@ -48,6 +48,7 @@ end
 - 更多教学示例与读法：[examples/README.md](examples/README.md)；完整 Live☆Twin 连锁示例见 [examples/text/live-twin-chain.flow](examples/text/live-twin-chain.flow)。
 - 完整语法（单一权威）：[skills/ygo-flow-dsl/](skills/ygo-flow-dsl/SKILL.md) 主册 + references 分册。
 - 集成契约（宿主如何驱动 dryrun 与默认候选）：[docs/integration-contract.md](docs/integration-contract.md)；其余设计/规范文档见 [docs/](docs/)。
+- 后端适配器契约（HAL/1 定稿规格 + 参考归一化骨架）：[docs/contract/ygo-hal-1.md](docs/contract/ygo-hal-1.md)；骨架 `ygo_flow/hal/` 独立于运行期（不被 compiler/runtime import），可离线跑合成 golden fixture。
 
 ## 数据
 

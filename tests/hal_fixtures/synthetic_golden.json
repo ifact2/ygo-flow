@@ -1,0 +1,253 @@
+{
+  "schema": "ygo-hal-golden/1",
+  "suite_id": "ygo-hal-synthetic-reference",
+  "version": 1,
+  "notes": "Synthetic-only public suite (H3). Card names, ids, engine bytes and builds are invented; no upstream card data is bundled.",
+  "cases": [
+    {
+      "id": "syn-b-001",
+      "tier": "B",
+      "provenance": "synthetic",
+      "description": "chain decision then card selection; two different dialect tables normalize to the same canonical decisions",
+      "scenario": {
+        "seed": 101,
+        "decks": [
+          "SyntheticDeckA",
+          "SyntheticDeckB"
+        ],
+        "flags": {
+          "answer_script": "scripted"
+        }
+      },
+      "state": {
+        "snapshot_mode": "clone",
+        "pins": {
+          "engine_build": "synthetic-build-1",
+          "message_set": "synthetic-family@1",
+          "scripts": "synthetic-scripts-h1",
+          "cdb": "synthetic-cdb-h1"
+        }
+      },
+      "flow": {
+        "schema": "ygo-flow/1",
+        "id": "syn-flow-1",
+        "deck": "SyntheticDeckA",
+        "steps": [
+          {
+            "op": "chain",
+            "card": "Example Card A",
+            "effect": 2,
+            "follow": [
+              {
+                "op": "select_card",
+                "card": "Example Card B"
+              }
+            ]
+          }
+        ]
+      },
+      "answer_script": [
+        "chain:0",
+        "c0"
+      ],
+      "expect": {
+        "verdict": "ok",
+        "errors": [],
+        "resolution": {
+          "status": "completed",
+          "actions": 1
+        },
+        "decisions": [
+          {
+            "prompt": "select_chain",
+            "params": {
+              "any_forced": true
+            },
+            "offers": [
+              {
+                "schema": "ygo-hal-offer/1",
+                "id": "chain:0",
+                "kind": "chain",
+                "card_id": 10000001,
+                "name": "Example Card A",
+                "effect": {
+                  "engine_id": 160000002,
+                  "dialect": "ocgcore-fluoro",
+                  "ordinal": 2,
+                  "forced": true
+                },
+                "zone": "monster",
+                "sequence": 0,
+                "controller": "you",
+                "position": "face_up_attack"
+              }
+            ],
+            "choice": [
+              "chain:0"
+            ]
+          },
+          {
+            "prompt": "select_card",
+            "params": {
+              "min": 1,
+              "max": 1
+            },
+            "offers": [
+              {
+                "schema": "ygo-hal-offer/1",
+                "id": "c0",
+                "kind": "card",
+                "card_id": 10000002,
+                "name": "Example Card B",
+                "zone": "hand",
+                "sequence": 1,
+                "controller": "you"
+              }
+            ],
+            "choice": [
+              "c0"
+            ]
+          }
+        ]
+      },
+      "tags": [
+        "synthetic",
+        "chain",
+        "tier-b"
+      ]
+    },
+    {
+      "id": "syn-b-002",
+      "tier": "B",
+      "provenance": "synthetic",
+      "description": "select_sum stays an independent canonical decision; a 1:N engine prompt sequence normalizes onto it only when semantically equivalent",
+      "scenario": {
+        "seed": 102,
+        "decks": [
+          "SyntheticDeckA",
+          "SyntheticDeckC"
+        ]
+      },
+      "flow": {
+        "schema": "ygo-flow/1",
+        "id": "syn-flow-2",
+        "deck": "SyntheticDeckA",
+        "steps": [
+          {
+            "op": "select_card",
+            "card": "Example Card C",
+            "count": "min"
+          }
+        ]
+      },
+      "answer_script": [
+        "c0",
+        "c1"
+      ],
+      "expect": {
+        "verdict": "ok",
+        "errors": [],
+        "decisions": [
+          {
+            "prompt": "select_sum",
+            "offers": [
+              {
+                "id": "c0",
+                "kind": "card",
+                "card_id": 10000003,
+                "name": "Example Card C",
+                "zone": "extra",
+                "controller": "you",
+                "sequence": 0
+              },
+              {
+                "id": "c1",
+                "kind": "card",
+                "card_id": 10000004,
+                "name": "Example Card D",
+                "zone": "extra",
+                "controller": "you",
+                "sequence": 1
+              }
+            ],
+            "choice": [
+              "c0",
+              "c1"
+            ]
+          }
+        ]
+      },
+      "tags": [
+        "synthetic",
+        "select_sum",
+        "one-to-many",
+        "tier-b"
+      ]
+    },
+    {
+      "id": "syn-a-001",
+      "tier": "A",
+      "provenance": "synthetic",
+      "description": "Tier A byte-exact raw message and query streams (synthetic bytes)",
+      "scenario": {
+        "seed": 201,
+        "decks": [
+          "SyntheticDeckA",
+          "SyntheticDeckB"
+        ]
+      },
+      "answer_script": [
+        "chain:0"
+      ],
+      "expect": {
+        "verdict": "ok",
+        "raw_messages_hex": [
+          "0102ff",
+          "0a0b0c",
+          "c0ffee"
+        ],
+        "queries_hex": [
+          "deadbeef",
+          "00000001"
+        ]
+      },
+      "tags": [
+        "synthetic",
+        "tier-a"
+      ]
+    },
+    {
+      "id": "syn-a-002",
+      "tier": "A",
+      "provenance": "synthetic",
+      "description": "known lineage difference, explicitly listed and never silently ignored",
+      "known_failure": {
+        "reason": "synthetic lineage quirk: trailing byte of the final raw message differs",
+        "effect": "raw_messages_hex differs in the last byte",
+        "tracked": "synthetic-issue-1"
+      },
+      "scenario": {
+        "seed": 202,
+        "decks": [
+          "SyntheticDeckA",
+          "SyntheticDeckC"
+        ]
+      },
+      "answer_script": [
+        "c0"
+      ],
+      "expect": {
+        "verdict": "ok",
+        "raw_messages_hex": [
+          "00"
+        ],
+        "queries_hex": []
+      },
+      "tags": [
+        "synthetic",
+        "tier-a",
+        "known-failure"
+      ]
+    }
+  ]
+}
