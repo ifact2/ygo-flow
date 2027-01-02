@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 YgoPlayer contributors
-"""P6 core dry-run integration (L1 static+engine validation, L2 hypotheses, L3 rounds).
+"""Core dry-run integration (static+engine validation, snapshot snapshots, rounds).
 
-The sidecar contract is in the ygo-flow-dryrun repository.  This module is
+The sidecar contract is docs/20261227-core-dryrun-contract.md.  This module is
 stdlib-only (urllib) because the agent image has no requests package.  It never
 raises for infrastructure failures: callers get a small dict with "degraded"
 and fall back to the P5 hand-written flow_check compiler.
@@ -15,6 +15,7 @@ import urllib.parse
 import urllib.request
 import base64
 import hashlib
+import copy
 
 from . import flow_locate
 
@@ -137,6 +138,11 @@ def flow_success(dr):
     with `end` legitimately reaches the opponent's next decision after all its
     steps executed (status=opponent_decision) -- that is a successful flow, not
     an error.  If steps are left unreached or errors exist, it is not.
+
+    2027-01-02: the fork dryrun marks steps of an untaken if/else/branch/loop/
+    scope path outcome=skipped.  Only the actually executed (taken) path is
+    judged: executed|skipped pass, while a not_reached/failed step means the
+    flow stopped before completing a step that was on the executed path.
     """
     if not isinstance(dr, dict):
         return False
@@ -156,6 +162,84 @@ def flow_success(dr):
         return False
     return all(isinstance(s, dict) and s.get("outcome") in ("executed", "skipped")
                for s in steps)
+
+
+def verdict_errors(dr):
+    """Actionable errors for a failed whole-flow verdict that reported none.
+
+    2027-01-02 r19 sky-12 v2: an if/else flow whose taken branch executed and
+    whose untaken else branch was counted as 'not_reached' returned ok=false
+    with errors=[] -- the model had nothing to act on and rewrote the flow
+    blindly.  A failed verdict must always carry a reason.  When the engine
+    reported no error, explain which steps of the executed path were not
+    executed/failed (1-based step ordinal + path so callers can attach the
+    source line), or that the flow never reached a successful status.  Untaken
+    conditional-branch steps are outcome=skipped in the fork dryrun and are
+    never reported here.
+    """
+    if not isinstance(dr, dict) or not dr.get("available"):
+        return []
+    try:
+        if flow_success(dr):
+            return []
+    except Exception:
+        return []
+    if dr.get("errors"):
+        return []
+    res = dr.get("result") if isinstance(dr.get("result"), dict) else {}
+    if res.get("errors"):
+        return []
+    try:
+        if resolution_errors(dr):
+            return []
+    except Exception:
+        pass
+    base = res.get("baseline") if isinstance(res.get("baseline"), dict) else {}
+    status = str(base.get("status") or dr.get("status") or "?")
+    steps = base.get("steps") if isinstance(base.get("steps"), list) else []
+    out = []
+    if not steps:
+        out.append({
+            "code": "steps_report_missing",
+            "message": ("flow 未通过真实引擎裁决（status=%s），且引擎未返回 baseline.steps，"
+                        "无法证明 flow 的每个步骤都已执行/跳过。请重跑 dryrun（使用同源重建的 "
+                        "fork 推演引擎）；若仍失败，按 errors/simulation 修正 flow。" % status),
+            "reason": "引擎未报告步骤执行状态，无法证明 flow 完成",
+            "status": status})
+        return out
+    for s in steps:
+        if not isinstance(s, dict):
+            continue
+        oc = s.get("outcome")
+        if oc in ("executed", "skipped"):
+            continue
+        _step = s.get("step")
+        _op = s.get("op") or "?"
+        _path = s.get("path") or ""
+        _what = "失败" if oc == "failed" else "未执行"
+        out.append({
+            "code": "step_failed" if oc == "failed" else "step_not_executed",
+            "message": ("flow 未通过真实引擎裁决（status=%s）：第 %s 步（op=%s，path=%s）%s"
+                        "（outcome=%s）。该步位于实际执行路径上；若它位于未走到的 "
+                        "if/branch/while/scope 分支内，应使用同源重建的 fork 推演引擎把未走分支"
+                        "记为 skipped；否则补齐该步的 follow/提示步骤，或用 if/branch 的 when "
+                        "表达条件分支（未写不等于跳过，optional 已不再跳过步骤）。"
+                        % (status, _step if _step is not None else "?", _op,
+                           _path or "?", _what, oc)),
+            "reason": "flow 步骤未执行/失败（%s）" % oc,
+            "step": _step, "path": _path, "op": _op, "outcome": oc, "status": status})
+        if len(out) >= 4:
+            break
+    if not out:
+        out.append({
+            "code": "flow_not_completed",
+            "message": ("flow 未通过真实引擎裁决（status=%s，engine_ok=false）但引擎未给出错误；"
+                        "合法成功仅当 status=flow_completed/duel_end，或 status=opponent_decision "
+                        "且实际执行路径上的步骤全部 executed/skipped。请检查 flow 末尾是否缺 "
+                        "end/阶段步骤，或补全被中断动作的结算 follow。" % status),
+            "reason": "flow 未完成且引擎无错误详情",
+            "status": status})
+    return out
 
 
 def resolution_of(obj):
@@ -909,6 +993,18 @@ def dryrun_flow(settings, snap, flow, hypotheses=None, disruptions=None, timeout
     base = str(getattr(settings, "core_dryrun_url", "") or "").rstrip("/")
     if not base:
         raise DryrunUnavailable("dryrun_url_unset")
+    # 2027-01-02 effect=N (card-text effect ordinal): the sidecar has no card
+    # contracts.  Decorate a transport COPY with the resolved contract desc /
+    # trigger flag / all effect descs so TS dryrun filters select_chain offers
+    # and answers yn windows exactly like the Python runtime.  The canonical
+    # flow document (and sha256) is never modified.
+    try:
+        from . import flow_effect
+        _decorated = copy.deepcopy(flow)
+        flow_effect.decorate_flow(_decorated)
+        flow = _decorated
+    except Exception:
+        pass
     body = {
         "schema": "ygo-dryrun-request/1",
         "snapshot_b64": snap.get("snapshot_b64"),
@@ -943,7 +1039,7 @@ def dryrun_flow(settings, snap, flow, hypotheses=None, disruptions=None, timeout
     # response plans and the live observation's chain_owners capability.  The
     # sidecar applies them at own select_chain windows after the flow's own
     # plans and before the experience/mechanical defaults, exactly like the
-    # live manager.
+    # live integrating host.
     if isinstance(runtime_options, dict):
         for _k, _v in runtime_options.items():
             if _v is not None:
@@ -1251,14 +1347,35 @@ def check_flow(settings, se, flow, hypotheses=None, disruptions=None, flow_text=
     # 2027-01-01: additive card-contract attribution for prompt_mismatch-class
     # errors (which card's unresolved settlement is asking the current prompt).
     # Advisory text only: never changes ok/errors codes/accept-reject logic.
+    # Attribution is an optional host-side extension: the public contract loader
+    # has no renderer/attribution helpers, so a host that supplies them gets
+    # the additive text and everyone else simply omits it.
     try:
         from . import card_contracts as _card_contracts
-        _attr = _card_contracts.attribution_for_errors(
-            out.get("errors") or [],
-            trace=((result.get("baseline") or {}).get("trace") if isinstance(result, dict) else None),
-            flow=flow)
-        if _attr:
-            out["card_attribution"] = _attr
+    except ImportError:
+        _card_contracts = None
+    _attr_fn = getattr(_card_contracts, "attribution_for_errors", None)
+    if callable(_attr_fn):
+        try:
+            _attr = _attr_fn(
+                out.get("errors") or [],
+                trace=((result.get("baseline") or {}).get("trace") if isinstance(result, dict) else None),
+                flow=flow)
+            if _attr:
+                out["card_attribution"] = _attr
+        except Exception:
+            pass
+    # 2027-01-02 r19 sky-12 v2: a failed whole-flow verdict must never be
+    # returned as ok=false with errors=[].  When the engine itself reported no
+    # error, synthesize an actionable diagnostic naming the unexecuted/failed
+    # steps of the executed path (1-based step/path, later line-annotated).
+    # Untaken if/else branch steps are outcome=skipped in the fork dryrun.
+    try:
+        if not flow_success(out) and not out.get("errors"):
+            _ve = verdict_errors(out)
+            if _ve:
+                out["verdict_errors"] = _ve
+                out["errors"] = list(_ve)
     except Exception:
         pass
     return out
@@ -1645,7 +1762,14 @@ def brief_for_event(dr):
         out["runtime_context"] = dr.get("runtime_context")
     if dr.get("available"):
         c = compact(dr.get("result") or {})
-        out["errors"] = c.get("errors")[:5]
+        _berr = c.get("errors")[:5]
+        if not _berr and dr.get("errors"):
+            # verdict/engine errors carried only on the wrapper (e.g. the
+            # synthesized step_not_executed for a failed-to-success verdict)
+            # must be visible in event evidence: never ok=false errors=[].
+            _berr = [public_issue(x) for x in (dr.get("errors") or [])
+                     if isinstance(x, dict)][:5]
+        out["errors"] = _berr
         out["warnings"] = c.get("warnings")[:5]
         out["comparison"] = c.get("comparison")
         out["baseline"] = c.get("baseline")

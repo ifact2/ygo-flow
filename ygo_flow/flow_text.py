@@ -22,7 +22,21 @@ import bisect
 import hashlib
 import json
 import copy
+import os
 import re
+try:
+    from . import flow_subflow
+except ImportError:
+    # Standalone load (spectator scripts load flow_text.py via importlib with
+    # no package context): load the pure-stdlib sibling module from the same
+    # directory.  Deployments that copy flow_text.py next to the spectator
+    # scripts must copy flow_subflow.py alongside it.
+    import importlib.util as _ilu
+    _sf_spec = _ilu.spec_from_file_location(
+        "flow_subflow", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                     "flow_subflow.py"))
+    flow_subflow = _ilu.module_from_spec(_sf_spec)
+    _sf_spec.loader.exec_module(flow_subflow)
 
 LEGACY_TEXT_VERSION = "ygo-flow-text/2.0"
 TEXT_VERSION = "ygo-flow-text/3.0"
@@ -697,9 +711,32 @@ def locator_matches_step(step, op, label):
     spec = _entry_label_items(label)
     if spec["kind"] == "id":
         try:
-            return int(step.get("card_id")) == int(spec["value"])
+            want = int(spec["value"])
         except Exception:
             return False
+        cid = step.get("card_id")
+        if cid is not None:
+            try:
+                if int(cid) == want:
+                    return True
+            except Exception:
+                pass
+        # 2027-01-02: bare-integer sugar stores the id in names=[<int>]; the id:
+        # locator must match it too (sky-03 false-reject: entry "select_card
+        # id:9726840" vs template "select_card 9726840" -> names=[9726840]).
+        names = step.get("names")
+        if isinstance(names, list):
+            for x in names:
+                try:
+                    if int(x) == want:
+                        return True
+                except Exception:
+                    continue
+        for k in ("card", "name"):
+            v = step.get(k)
+            if isinstance(v, str) and v.isdigit() and int(v) == want:
+                return True
+        return False
     if spec["kind"] == "list":
         pool = []
         for k in ("name_contains", "names"):
@@ -1082,6 +1119,16 @@ def walk_settlement_scope_violations(doc):
                 continue
             p = "%s[%d]" % (prefix, i)
             op = st.get("op")
+            if op in ("try", "any") and in_resolution:
+                out.append({
+                    "code": "text_control_scope",
+                    "path": p + ".op",
+                    "op": op,
+                    "message": (
+                        "%s 是计划层控制节点，不能写在动作/连锁的结算作用域（follow）内；"
+                        "可选/备选行动写在主 flow/def 体/phase 平级/if/while/branch 里" % op),
+                    "reason": "try/any 不得出现在结算作用域",
+                })
             if op in prompt_ops and not in_resolution:
                 out.append({
                     "code": "text_scope_violation",
@@ -1114,6 +1161,13 @@ def walk_settlement_scope_violations(doc):
                 walk(st.get("steps") or [], p + ".steps", in_resolution)
             elif op == "phase":
                 walk(st.get("pre_steps") or [], p + ".pre_steps", in_resolution)
+            elif op == "try":
+                walk(st.get("steps") or [], p + ".steps", in_resolution)
+            elif op == "any":
+                for bi, b in enumerate(st.get("branches") or []):
+                    if isinstance(b, dict) and isinstance(b.get("steps"), list):
+                        walk(b["steps"], "%s.branches[%d].steps" % (p, bi),
+                             in_resolution)
             if op == "scope" and isinstance(st.get("opponent_plan"), dict):
                 plan = st.get("opponent_plan") or {}
                 for key in ("cost", "effect"):
@@ -1121,6 +1175,12 @@ def walk_settlement_scope_violations(doc):
                         walk(plan.get(key), "%s.opponent_plan.%s" % (p, key), True)
 
     walk(doc.get("steps"), "steps", False)
+    # 2027-01-02 sub-flow RFC §1: def bodies obey the same settlement scope rule.
+    defs = doc.get("defs")
+    if isinstance(defs, dict):
+        for name, d in defs.items():
+            if isinstance(d, dict):
+                walk(d.get("steps"), "defs.%s.steps" % name, False)
     return out
 
 
@@ -1226,6 +1286,10 @@ class _Parser(object):
         # "macro_body" = direct body of spsummon (settlement/return steps
         # not allowed there).  Control-flow blocks are transparent.
         self._res_stack = []
+        # 2027-01-02 sub-flow RFC §1: >0 while parsing a def body (phase/end
+        # forbidden there; def is a single-phase reusable fragment).
+        self._in_def = 0
+        self._def_name = None
 
     def _push_res_scope(self, kind):
         self._res_stack.append(kind)
@@ -1806,7 +1870,7 @@ class _Parser(object):
             self._resolve_nested_resume()
         if "id" not in self.doc:
             self.doc["id"] = self._flow_id_value()
-        if not self.doc.get("steps"):
+        if not self.doc.get("steps") and not self.doc.get("defs"):
             raise FlowTextError("text_empty", "文本 flow 没有可执行语句", 1, 1, "",
                                 "至少写一个执行语句（如 activate / summon / end）")
         # 2027-01-01 flow.auto removed: mechanical defaults are unconditional, so
@@ -2044,7 +2108,7 @@ class _Parser(object):
                           "auto 块已移除（2027-01-01）：机械默认由执行层无条件处理"
                           "（select_card count=min / select_option index=0 / "
                           "select_position face_up_attack / select_place 首个合法落位 / "
-                          "select_yesno、select_effect_yn 默认 yes）；非机械决策请写显式步骤或 chain",
+                           "select_yesno 默认 yes；select_effect_yn 仅无活跃 flow 覆盖时默认 yes，活跃 flow 未声明的可选诱发由计划主动答 no）；非机械决策请写显式步骤或 chain",
                           save, "flow.auto 不再存在")
             if w in ("response", "phase_policy"):
                 self._consume_word(w)
@@ -2109,6 +2173,11 @@ class _Parser(object):
                 break
             if self._terminated:
                 self._err("text_syntax", "return unknown 之后不能再有可执行语句")
+            if self._at_keyword("def"):
+                # 2027-01-02 sub-flow RFC §1.1: top-level def block; registers
+                # into doc["defs"], not a main-flow step.
+                self._parse_def()
+                continue
             idx = len(steps)
             path = "steps[%d]" % idx
             st = self._parse_stmt(path, "steps")
@@ -3484,10 +3553,219 @@ class _Parser(object):
             self._err("text_duplicate_field", "步骤字段 %s 重复" % key)
         step[key] = val
 
+    def _parse_def(self):
+        """2027-01-02 sub-flow RFC §1.1: `def <name> { <statements> }`.
+
+        Top-level only; body is a single-phase fragment (phase/end forbidden,
+        enforced via self._in_def in _parse_stmt).  Registers the def into
+        doc["defs"]; the session registry is populated by the integrating host on
+        successful compile (RFC §1.4).
+        """
+        start = self.i
+        self._consume_word("def")
+        self._skip_inline()
+        name_start = self.i
+        name = self._read_ident()
+        if not flow_subflow.DEF_NAME_RE.match(name):
+            self._err("def_name_invalid",
+                      "def 名 %r 非法：须匹配 ^[A-Za-z_][A-Za-z0-9_]{0,63}$" % name,
+                      name_start)
+        self._skip_inline()
+        if self._peek() != "{":
+            self._err("text_syntax", "def %s 需要 { ... } 块（子 flow 体）" % name)
+        if name in (self.doc.get("defs") or {}):
+            self._err("def_duplicate", "def %s 在同一文件内重复定义" % name, name_start)
+        brace = self.i
+        self.i += 1
+        node_path = "defs.%s" % name
+        self._add_node(node_path, "", start)
+        container = node_path + ".steps"
+        self._add_node(container, node_path, brace)
+        self._in_def += 1
+        self._def_name = name
+        try:
+            steps = self._parse_steps(container, container, 0)
+        finally:
+            self._in_def -= 1
+            self._def_name = None
+        self._expect_close_brace()
+        self._finish_node(container)
+        self._finish_node(node_path)
+        if not steps:
+            self._err("def_empty", "def %s 体为空：子 flow 至少要有一条语句" % name, start)
+        self.doc.setdefault("defs", {})[name] = {"steps": steps,
+                                               "line": self._loc(start)[0]}
+        self._end_statement()
+
+    def _parse_call(self, path, parent, start):
+        """2027-01-02 sub-flow RFC §1: `call local:<name>` / `call lib:<d>/<f>/<n>`."""
+        self._add_node(path, parent, start)
+        _ref, info = self._read_call_ref()
+        step = {"op": "call", "ref": info["ref"]}
+        self._end_statement()
+        self._finish_node(path)
+        self._register_step(path, step)
+        return step
+
+    def _read_call_ref(self, what="call"):
+        """Read a call ref token (local:<name> / lib:<deck>/<flow_id>/<def_name>).
+
+        Returns (ref, info); raises FlowTextError with 1-based line/column on
+        an invalid ref (RFC 20270102 §1.3 / §2.2).  Shared by call / try / any.
+        """
+        self._skip_inline()
+        ref_start = self.i
+        j = self.i
+        while j < self.n and self.src[j] not in " \t\r\n;{}#":
+            j += 1
+        ref = self.src[self.i:j]
+        self.i = j
+        info, code = flow_subflow.parse_ref(ref)
+        if code is not None:
+            if code == "lib_ref_missing_def":
+                self._err(code,
+                          "%s %r 缺 def 段：主 flow 不可被 call；整文件执行用 "
+                          "library:<deck>/<id> 提交，call 必须指名 def"
+                          "（lib:<deck>/<flow_id>/<def_name>）" % (what, ref), ref_start)
+            self._err(code,
+                      "%s 引用 %r 非法：应为 local:<name> 或 "
+                      "lib:<deck>/<flow_id>/<def_name>" % (what, ref), ref_start)
+        return ref, info
+
+    def _control_scope_guard(self, word, start):
+        """2027-01-02 control-flow RFC §2.2: try/any are PLAN-level control
+        nodes; they never belong to a chain/effect/cost settlement scope."""
+        if self._res_scope > 0:
+            self._err("text_control_scope",
+                      "%s 是计划层控制节点，不能写在 chain/effect/cost 结算作用域内；"
+                      "结算提示步骤写在动作的 effect{}/cost{} 内，可选/备选行动写在 "
+                      "主 flow/def 体/phase 平级/if/while/branch 里" % word,
+                      start,
+                      "try/any 不得出现在结算作用域（_res_scope>0）")
+
+    def _parse_control_try(self, path, parent, start):
+        """2027-01-02 control-flow RFC §2.2: `try call <ref>` / `try <ref>`
+        (sugar) / `try { ... }` (inline block) / `try any { ... }` (optional
+        priority choice).  Canonical: {"op":"try","body":{"op":"call",...}}
+        or {"op":"try","steps":[...]}; try any = try wrapping a single any."""
+        self._add_node(path, parent, start)
+        self._control_scope_guard("try", start)
+        self._skip_inline()
+        w = self._peek_ident_at(self.i)
+        if w == "call":
+            self._read_ident()
+            body_start = self.i
+            _ref, info = self._read_call_ref("try call")
+            self._add_node(path + ".body", path, body_start)
+            body = {"op": "call", "ref": info["ref"]}
+            self._register_step(path + ".body", body)
+            self._finish_node(path + ".body")
+            step = {"op": "try", "body": body}
+            self._end_statement()
+        elif w == "any":
+            any_start = self.i
+            self._read_ident()
+            inner = self._parse_control_any("%s.steps[0]" % path, path, any_start)
+            step = {"op": "try", "steps": [inner]}
+        elif self._peek() == "{":
+            brace = self.i
+            self.i += 1
+            container = "%s.steps" % path
+            self._add_node(container, path, brace)
+            steps = self._parse_steps(container, path, 0)
+            self._expect_close_brace()
+            self._finish_node(container)
+            if not steps:
+                self._err("text_syntax",
+                          "try 块不能为空：至少写一条语句（或写 try call <ref>）", start)
+            step = {"op": "try", "steps": steps}
+        elif w in ("local", "lib") \
+                and self.src[self.i + len(w):self.i + len(w) + 1] == ":":
+            body_start = self.i
+            _ref, info = self._read_call_ref("try")
+            self._add_node(path + ".body", path, body_start)
+            body = {"op": "call", "ref": info["ref"]}
+            self._register_step(path + ".body", body)
+            self._finish_node(path + ".body")
+            step = {"op": "try", "body": body}
+            self._end_statement()
+        else:
+            self._err("text_syntax",
+                      "try 之后应为 call <ref> / <ref>（local:|lib: 糖）/ "
+                      "any { ... } / { ... } 内联块", self.i)
+        self._finish_node(path)
+        self._register_step(path, step)
+        return step
+
+    def _parse_control_any(self, path, parent, start):
+        """2027-01-02 control-flow RFC §2.2: `any { call ...; call ... }`.
+        Branches are call statements (local/lib mixed), 1..8 of them; order =
+        priority.  Canonical: {"op":"any","branches":[{"op":"call",...},...]}."""
+        self._add_node(path, parent, start)
+        self._control_scope_guard("any", start)
+        self._skip_inline()
+        if self._peek() != "{":
+            self._err("text_syntax", "any 之后应为 { call ...; call ... } 块"
+                      "（分支只能是 call 语句）", self.i)
+        brace = self.i
+        self.i += 1
+        container = "%s.branches" % path
+        self._add_node(container, path, brace)
+        branches = []
+        while True:
+            self._skip_separators()
+            if self.i >= self.n:
+                self._err("text_unbalanced", "any 块缺少 }")
+            if self.src[self.i] == "}":
+                self.i += 1
+                break
+            if self._terminated:
+                self._err("text_syntax", "return unknown 之后不能再有可执行语句")
+            bpath = "%s[%d]" % (container, len(branches))
+            bstart = self.i
+            w = self._peek_ident_at(self.i)
+            if w != "call":
+                self._err("any_branch_invalid",
+                          "any 块分支只能是 call 语句（call local:<name> / "
+                          "call lib:<deck>/<flow_id>/<def_name>）；v1 不接受内联块分支，"
+                          "实际是 %r" % (w or self.src[self.i:self.i + 12]), bstart)
+            st = self._parse_stmt(bpath, path)
+            branches.append(st)
+            if len(branches) > 8:
+                self._err("any_too_many_branches",
+                          "any 分支数超过上限 8（与探测预算 ≤8 次 dryrun 一致）；"
+                          "请合并或拆分备选", bstart)
+        self._finish_node(container)
+        if not branches:
+            self._err("empty_any_block", "any 块为空：至少要有一个 call 分支", start)
+        step = {"op": "any", "branches": branches}
+        self._finish_node(path)
+        self._register_step(path, step)
+        return step
+
     def _parse_stmt(self, path, parent):
         self._skip_inline()
         start = self.i
         word = self._read_ident()
+        if word == "def":
+            self._err("def_not_top_level",
+                      "def 只能写在文件顶层，不能嵌在 phase/chain/effect/控制块或另一个 def 内",
+                      start)
+        if word == "call":
+            return self._parse_call(path, parent, start)
+        if word == "try":
+            return self._parse_control_try(path, parent, start)
+        if word == "any":
+            return self._parse_control_any(path, parent, start)
+        if self._in_def and word in ("phase", "end"):
+            self._err("def_phase_forbidden",
+                      "子 flow（def %s）限定单一 phase 内：禁止 phase/end；"
+                      "转阶段一定是主 flow 的能力" % (self._def_name or "?"), start)
+        if self._in_def and word == "opp" \
+                and (self._peek_words(1) or [""])[0] == "phase":
+            self._err("def_phase_forbidden",
+                      "子 flow（def %s）限定单一 phase 内：禁止 opp phase；"
+                      "转阶段一定是主 flow 的能力" % (self._def_name or "?"), start)
         if word == ("spsummon" + "_effect"):
             # 2027-01-01 rename: the old macro name is rejected with a hint.
             self._err("text_legacy_op_name",
@@ -4055,12 +4333,91 @@ class _Serializer(object):
                 out = self._opp_block(step, path, indent)
             elif op in ("if", "while", "branch", "repeat"):
                 out = self._control(step, path, indent)
+            elif op == "call":
+                if any(k not in ("op", "ref", "note") for k in step):
+                    out = None
+                else:
+                    inline_ann = bool(self.anns.get(path, {}).get("inline"))
+                    out = self.comments(path, "before", indent)
+                    out.append(" " * indent + "call " + str(step.get("ref"))
+                               + self.inline_comments(path)
+                               + self.note_suffix(step, inline_ann))
+                    out.extend(self.comments(path, "after", indent))
+            elif op == "try":
+                out = self._try_block(step, path, indent)
+            elif op == "any":
+                out = self._any_block(step, path, indent)
             else:
                 out = self._plain(step, path, indent)
         except Exception:
             out = None
         if out is None:
             return self._raw(step, path, indent)
+        return out
+
+    def _try_block(self, step, path, indent):
+        """2027-01-02 control-flow RFC §2.2 serializer: try call <ref> /
+        try { ... } / try any { ... }.  Expanded forms (try.steps holding
+        inlined def steps) still serialize as an inline block; an any with
+        inlined {"steps":...} branches falls back to raw JSON."""
+        if any(k not in ("op", "body", "steps", "note") for k in step):
+            return None
+        inline_ann = bool(self.anns.get(path, {}).get("inline"))
+        note_sfx = self.note_suffix(step, inline_ann)
+        out = self.comments(path, "before", indent)
+        body = step.get("body")
+        steps = step.get("steps")
+        if isinstance(body, dict) and body.get("op") == "call" and "steps" not in step:
+            if any(k not in ("op", "ref") for k in body):
+                return None
+            out.append(" " * indent + "try call " + str(body.get("ref"))
+                       + self.inline_comments(path) + note_sfx)
+        elif (isinstance(steps, list) and len(steps) == 1
+              and isinstance(steps[0], dict) and steps[0].get("op") == "any"
+              and "body" not in step):
+            inner = self._any_block(steps[0], "%s.steps[0]" % path, indent,
+                                    head="try any",
+                                    inline=self.inline_comments(path),
+                                    note_sfx=note_sfx)
+            if inner is None:
+                return None
+            out.extend(inner)
+        elif isinstance(steps, list) and steps and "body" not in step:
+            out.append(" " * indent + "try {" + self.inline_comments(path) + note_sfx)
+            out.extend(self._emit_children(steps, "%s.steps" % path, 0, indent + 2))
+            out.append(" " * indent + "}")
+        else:
+            return None
+        out.extend(self.comments(path, "after", indent))
+        return out
+
+    def _any_block(self, step, path, indent, head="any", inline=None, note_sfx=None):
+        if any(k not in ("op", "branches", "note") for k in step):
+            return None
+        branches = step.get("branches")
+        if not isinstance(branches, list) or not branches or len(branches) > 8:
+            return None
+        if inline is None:
+            inline = self.inline_comments(path)
+        if note_sfx is None:
+            inline_ann = bool(self.anns.get(path, {}).get("inline"))
+            note_sfx = self.note_suffix(step, inline_ann)
+        out = self.comments(path, "before", indent)
+        out.append(" " * indent + head + " {" + inline + note_sfx)
+        for bi, b in enumerate(branches):
+            if not isinstance(b, dict) or b.get("op") != "call":
+                return None
+            if any(k not in ("op", "ref", "note") for k in b):
+                return None
+            bpath = "%s.branches[%d]" % (path, bi)
+            out.extend(self.comments(bpath, "before", indent + 2))
+            binline = bool(self.anns.get(bpath, {}).get("inline"))
+            out.append(" " * (indent + 2) + "call " + str(b.get("ref"))
+                       + self.inline_comments(bpath)
+                       + self.note_suffix(b, binline))
+            out.extend(self.comments(bpath, "after", indent + 2))
+        out.append(" " * indent + "}")
+        out.extend(self.comments(path, "after", indent))
         return out
 
     def _phase_block(self, step, path, indent):
@@ -4773,6 +5130,15 @@ class _Serializer(object):
             val = doc.get(key)
             if isinstance(val, dict) and val:
                 lines.append("%s: %s" % (key, _compact_json(val)))
+        # 2027-01-02 sub-flow RFC §1.1: def blocks render before the main flow.
+        defs = doc.get("defs")
+        if isinstance(defs, dict) and defs:
+            for name in sorted(defs.keys()):
+                d = defs[name] if isinstance(defs[name], dict) else {}
+                lines.append("def %s {" % name)
+                lines.extend(self._emit_children(d.get("steps") or [],
+                                                 "defs.%s.steps" % name, 0, 2))
+                lines.append("}")
         body = self._render_resume_body(0)
         if body is None:
             raise FlowTextError("text_syntax", "flow 正文无法序列化为文本（含无法表示的步骤）", 1, 1, "",

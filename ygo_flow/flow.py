@@ -15,13 +15,13 @@ A flow is plain JSON data (no arbitrary code).  Example:
 The executor maps the *next* primitive step onto the legal offers of the
 current WindBot decision.  A mandatory step with no legal mapping (or a
 failing require/step condition, or a select_chain window the response policy
-does not cover) interrupts the flow: the controller asks the LLM for this
-decision and its answer may carry a new "flow" document (validated here).
+does not cover) interrupts the flow: the integrating host decides the next
+step (optionally via an LLM authoring loop) and may supply a new "flow" document (validated here).
 2026-12-31 hard rule: there is NO optional skipping.  A flow is a committed
 plan; a primitive step whose prompt/offer/condition does not apply interrupts
 the flow (runtime/dryrun reports the reason), it never silently skips ahead or
 declares the rest of the plan completed.  Everything unknown falls back to the
-existing per-decision LLM / WindBot fallback path via interrupt -> replan.
+the host's per-decision fallback path via interrupt -> replan.
 """
 import copy
 import json
@@ -30,6 +30,8 @@ import re
 import sqlite3
 
 from . import policy as policy_engine
+from . import flow_subflow
+from . import flow_effect
 
 SCHEMA = "ygo-flow/1"
 FLOW_META_SCHEMA = "ygo-flow-meta/1"
@@ -207,6 +209,26 @@ AUTO_PROMPTS = ("select_card", "select_option", "select_effect_yn", "select_yesn
 # omitted entirely: the engine's settlement is automatic (auto/flow_auto).
 FORCED_SINGLE_PROMPTS = ("select_option", "select_effect_yn", "select_yesno")
 
+# 2027-01-02 user ruling (unique-select = assert): a select step written in a
+# flow is an assertion that the engine's unique/forced selection happened.
+# These ops may be advanced as "assert satisfied" when the selection was
+# already answered by an automatic layer (practice forced offer / forced
+# unique / mechanic default) or when the observation proves the selected card
+# moved.  Multi-offer windows are NEVER skipped.
+ASSERT_SELECT_OPS = frozenset(("select_card", "option", "effect_yes", "effect_no",
+                               "position"))
+
+# 2027-01-02 action settlement lifetime: every card/attack action step keeps
+# its flow installed until a free prompt (select_idle/select_battle) proves the
+# action settled.  `attack` (and the other action ops) have select_chain windows
+# during their resolution; an unwritten chain in the action means those
+# windows are mechanically passed, never sent to the LLM (the flow must not
+# retire right after the action step's first prompt).  Phase transitions
+# (battle/mp2/end_battle) and `end` keep their existing immediate-completion /
+# turn-end declaration lifecycles (they have no resolution windows).
+ACTION_SETTLEMENT_OPS = frozenset(("activate", "summon", "spsummon", "set_monster",
+                                   "set_spell", "reposition", "attack"))
+
 
 def auto_declared(auto, prompt):
     """True when the flow's `auto` block explicitly declares a handler for prompt.
@@ -255,6 +277,180 @@ def forced_single_choice(prompt, offers):
         return None
     return [str(o.get("id"))]
 
+
+def select_window_forced_unique(prompt, params, offers):
+    """True when the engine window itself offers exactly ONE legal answer.
+
+    2027-01-02 unique-select=assert guard: only such a window may be treated as
+    already satisfied by an automatic answer.  A multi-offer window is a real
+    decision and a written step for it is NEVER skipped."""
+    params = params if isinstance(params, dict) else {}
+    offs = [o for o in (offers or [])
+            if isinstance(o, dict) and o.get("id") is not None]
+    if prompt == "select_card":
+        cards = [o for o in offs if o.get("kind") == "card"]
+        try:
+            mn = int(params.get("min", 0) or 0)
+            _mxr = params.get("max")
+            mx = int(_mxr) if _mxr is not None else mn
+        except Exception:
+            return False
+        return len(cards) == 1 and mn == 1 and mx == 1
+    if prompt == "select_option":
+        return len([o for o in offs if o.get("kind") == "option"]) == 1
+    if prompt in ("select_effect_yn", "select_yesno"):
+        return len(offs) == 1 and str(offs[0].get("id")) in ("yes", "no")
+    if prompt == "select_position":
+        return len([o for o in offs if o.get("kind") == "position"]) == 1
+    return False
+
+
+def select_assert_auto_evidence(step, auto_answers, obs=None):
+    """Evidence (b): the step's prompt was already answered automatically.
+
+    `auto_answers` is a newest-last list of non-LLM decision records
+    {prompt, choice, offers, params, source} kept by the integrating host
+    (`_note_success_locked`).  The record must be a forced/unique window,
+    and executing the written step against THAT window must produce exactly
+    the recorded choice.  Returns an evidence dict or None."""
+    if not isinstance(step, dict) or step.get("op") not in ASSERT_SELECT_OPS:
+        return None
+    targets = OP_PROMPTS.get(step.get("op")) or ()
+    recs = auto_answers if isinstance(auto_answers, (list, tuple)) else []
+    for rec in reversed(list(recs)):
+        if not isinstance(rec, dict):
+            continue
+        rp = str(rec.get("prompt") or "")
+        if rp not in targets:
+            continue
+        src = str(rec.get("source") or "")
+        if not src or src == "llm":
+            continue
+        roffers = rec.get("offers") if isinstance(rec.get("offers"), list) else []
+        rparams = rec.get("params") if isinstance(rec.get("params"), dict) else {}
+        if (src != "practice_forced_offer"
+                and not select_window_forced_unique(rp, rparams, roffers)):
+            continue
+        try:
+            rres = execute_step(step, rp, rparams, roffers, obs)
+        except Exception:
+            rres = None
+        if not (isinstance(rres, dict) and rres.get("ok")):
+            continue
+        if ([str(x) for x in (rres.get("choice") or [])]
+                != [str(x) for x in (rec.get("choice") or [])]):
+            continue
+        return {"evidence": "auto_answer", "prompt_answered": rp, "auto_source": src,
+                "choice": list(rec.get("choice") or [])}
+    return None
+
+
+_OBS_CARD_ZONES = (("hand", 2), ("monster_zones", 4), ("spell_zones", 8),
+                   ("graveyard", 16), ("banished", 32), ("extra_deck", 64))
+
+
+def select_assert_obs_evidence(step, prompt, offers, obs=None, prev_obs=None):
+    """Evidence (a): the engine settled a unique single-card selection without
+    sending us the prompt; the observation proves the target already moved.
+
+    Only select_card with one concrete target is verifiable from observation.
+    When the CURRENT prompt is the same select family, the target must not be
+    among the current offers (otherwise this is the step's own window and the
+    failure is a real selector/count error -> interrupt, never skip).
+
+    2027-01-02 tightening: the target must have MOVED since the previous
+    observation (a newly observed zone).  A target that was already in hand in
+    the previous observation is NOT proof of an auto-settled selection (it may
+    simply be the pre-existing hand card an effect never selected) -> no skip."""
+    if not isinstance(step, dict) or step.get("op") != "select_card":
+        return None
+    if not isinstance(obs, dict) or not isinstance(prev_obs, dict):
+        return None
+    # A real previous observation has the "you" side; an absent/placeholder
+    # observation is no evidence at all (fail-safe: keep the interrupt).
+    if not isinstance(prev_obs.get("you"), dict) or not prev_obs.get("you"):
+        return None
+    cnt = step.get("count", None)
+    if cnt not in (None, "min", 1):
+        return None
+    targets = []
+    for k in ("card", "card_id"):
+        if k in step:
+            targets.append({k: step[k]})
+    nc = step.get("name_contains")
+    if isinstance(nc, list):
+        for x in nc:
+            targets.append({"name_contains": [x]})
+    names = step.get("names") if isinstance(step.get("names"), list) else []
+    for nm in names:
+        targets.append({"names": [nm]})
+    if not targets:
+        return None
+
+    def _matches(c):
+        for sel in targets:
+            if "card_id" in sel and c.get("id") == sel["card_id"]:
+                return True
+            if "card" in sel and str(c.get("name") or "") == str(sel["card"]):
+                return True
+            if "name_contains" in sel and any(
+                    str(x) in str(c.get("name") or "") for x in sel["name_contains"]):
+                return True
+            if "names" in sel:
+                for e in sel["names"]:
+                    if isinstance(e, int) and not isinstance(e, bool) and c.get("id") == e:
+                        return True
+                    if isinstance(e, str) and str(c.get("name") or "") == e:
+                        return True
+        return False
+
+    if prompt in ("select_card", "select_unselect_card"):
+        for o in offers or []:
+            if not isinstance(o, dict):
+                continue
+            card = _offer_card(o)
+            cid = card.get("id") if card.get("id") is not None else o.get("card_id")
+            if any((("card_id" in sel and cid == sel["card_id"])
+                    or ("card" in sel and str(card.get("name") or "") == str(sel["card"]))
+                    or ("name_contains" in sel and any(str(x) in str(card.get("name") or "")
+                                                       for x in sel["name_contains"]))
+                    or ("names" in sel and any(
+                        (isinstance(e, int) and not isinstance(e, bool) and cid == e)
+                        or (isinstance(e, str) and str(card.get("name") or "") == e)
+                        for e in sel["names"]))) for sel in targets):
+                return None
+    zmask = None
+    if "zone" in step or "location" in step:
+        zmask = card_zone_mask(step.get("zone") if "zone" in step else step.get("location"))
+    you = obs.get("you") if isinstance(obs.get("you"), dict) else {}
+    present = set()
+    for zname, mask in _OBS_CARD_ZONES:
+        for c in (you.get(zname) or []):
+            if isinstance(c, dict) and _matches(c):
+                present.add(mask)
+    if not present:
+        return None
+    if zmask is not None and any(zmask & m for m in present):
+        return None
+    # newly observed zone since the previous observation: actual movement proof
+    _you_prev = prev_obs.get("you") if isinstance(prev_obs.get("you"), dict) else {}
+    before = set()
+    for zname, mask in _OBS_CARD_ZONES:
+        for c in (_you_prev.get(zname) or []):
+            if isinstance(c, dict) and _matches(c):
+                before.add(mask)
+    moved = present - before
+    if not moved:
+        return None
+    return {"evidence": "obs_result", "zones": sorted(present), "new_zones": sorted(moved)}
+
+
+def _select_assert_satisfied(step, prompt, offers, obs, auto_answers, prev_obs=None):
+    ev = select_assert_auto_evidence(step, auto_answers, obs)
+    if ev is not None:
+        return ev
+    return select_assert_obs_evidence(step, prompt, offers, obs, prev_obs=prev_obs)
+
 # 2026-12-31 minimal activation-resolution completeness.  These are the
 # modeled WindBot prompts that can be emitted while an activated card/effect
 # resolves (source: srvpro2 core-dryrun PROMPT_NAMES: select_card/select_chain/
@@ -302,14 +498,18 @@ LLM_FLOW_HINT = (
     "不要写 schema/id/deck/description/when/require，不要 steps { } 包裹，不要 repeat/note=。flow 文件是纯计划模板，不能写 resume（裸 resume 或 resume { } 都报 text_resume_dynamic_only；续写只在提交 JSON 用 resume:true+entry 动态指定起点）。"
     "解析后自动补 schema、id（.flow 文件名作 id 优先，否则内容哈希）、deck（编译/安装时取当前 deck）；没有 when/require=无条件。"
     "安装/运行条件由经验脚本（exp_script）把关，flow 只写执行计划；步骤 when / if / while / branch 是执行期分支，不是安装条件。"
-    "【auto 已移除·2027-01-01】flow 文件不写 auto（写了报 text_auto_removed）；机械默认由执行层无条件处理：select_card count=min / select_option index=0 / select_position position=face_up_attack / select_place 首个合法落位 / select_yesno、select_effect_yn 默认 yes。没写的 prompt 机械默认能答就答，不能答就中断；非机械决策必须写显式步骤。"
-    "【哲学】flow=意图声明；经验脚本=可进化策略层（只在复盘 P6 修改、一局内版本恒定）；引擎=事实层。"
+    "【auto 已移除·2027-01-01】flow 文件不写 auto（写了报 text_auto_removed）；机械默认由执行层无条件处理：select_card count=min / select_option index=0 / select_position position=face_up_attack / select_place 首个合法落位 / select_yesno 默认 yes；select_effect_yn 只在没有活跃 flow 覆盖该窗口时机械默认 yes。"
+    "【子 flow 与控制流·2027-01-02】def <name> { ... } 仅文件顶层（单一 phase 片段，禁 phase/end），编译成功即注册本局会话注册表；call local:<name> / call lib:<deck>/<flow_id>/<def_name> 引用执行（引用非复制、无参数；主 flow 不可被 call）。try call <ref>（可简写 try <ref>）=可选执行：真实引擎探针判不可行则跳过并记原因（带行号），不打断；any { call ...; call ... }=备选按书写顺序取第一个可行分支（1..8 个，local/lib 混用；全不可行才 interrupt→replan）；try any { ... }=可选优先级选择（有可行跑第一个，全不可行跳过）。try { ... } 可包内联块。try/any 是计划层控制节点，不能写在 chain/effect/cost 结算作用域内（text_control_scope）。compile/dryrun 有当前快照时按真实引擎探针选分支（结果 control_probe 字段）；运行期到达节点时对活快照重探，场况漂移可切换选择。小例：phase Main1 换行 try call local:optional_pop 换行 any { call lib:SkyStriker2026/x/negate_crossout; call local:negate_monster } 换行 end。"
+    "【哲学】flow=意图声明；宿主可选的策略层（复盘时演进、一局内版本恒定）；引擎=事实层。"
     "【参数省略族·2026-12-31】省略=按引擎唯一合法值/经验默认/机械默认；写了=显式断言（写错带行号报错）："
     "① select_card 的 count：引擎固定数量（min=max=1，通常 1）时省略（默认 1）；多选（min<max）才写 count=min|max|N（count=min 语义保留，省略=min）；写了 N 但 N 不在引擎 [min,max] 内 → step_no_legal_mapping 带行号（不再悄悄 clamp）。"
-    "② select_option/select_effect_yn/select_yesno 只有一个合法 offer（唯一 option，或只有 yes、无 no offer）→ 强制单 offer 自动结算（auto='forced_unique'），该提示本身不需要写步骤；多 offer 时按机械默认（option 0 / yn yes）处理。"
+    "② select_option/select_effect_yn/select_yesno 只有一个合法 offer（唯一 option，或只有 yes、无 no offer）→ 强制单 offer 自动结算（auto='forced_unique'），该提示本身不需要写步骤；多 offer 时 select_option 按机械默认 option 0；select_effect_yn 在活跃 flow 中由计划层主动答 no（未声明该效果），只有无 flow 覆盖的窗口才机械默认 yes。"
     "③ select_place / select_chain 窗口（己方回合以及有 active flow 的对方回合窗口）未写显式步骤时进入默认决策链：flow 显式步骤/response/phase_policy > 置信度最高且经当前剩余 flow 真实编译验证的经验脚本默认（source=exp_default，事件带 flow_default_source/script/confidence/verified_by）> 机械默认（首个合法 place / 非 forced pass 或首个 forced；source=flow_auto，flow_default_source=mechanic）。compile/dryrun 与运行期同一条链。"
     "④ 卡名（card/card_id/names）保留：它是意图与断言，不要省略；省略只针对引擎已确定的数量/唯一答案/位置/连锁。省略绝不绕过逐行动结算完整性（activate/summon/spsummon 仍需结算完成证据）。"
-    "【效果特召宏·spsummon·2027-01-01】效果特殊召唤“我知道召哪张卡”且被召唤卡有登场诱发时，在触发它的 activate/chain 的 effect{} 内写 spsummon <card_id|完整卡名> { place … chain <同一张卡> { effect { …它自己的结算… } } }：目标选择被宏吸收、落位写块内普通 place 步骤（不写 place= 头部参数）；登场诱发的 DSL 语义是独立效果发动：chain <同一张卡> = 发动（隐含 yes），空块 {} / pass = 不发动（隐含 no）；不要写 effect_yes/effect_no，也不要在 auto 写该卡的 select_effect_yn/select_yesno——编译器/执行层自动适配引擎 yn 窗口并解决 auto 冲突（空块不会被 auto yes 激活，chain 不会被 auto no 拦住）；特召源自己的选卡/送墓步骤留在宏外、块内只回答被召唤卡的窗口；嵌套宏只能写在 chain 的 effect 内。有当前快照的 compile/dryrun 会用真实引擎有界展开（≤8 次/4s，同一快照）；无快照仅静态预览不能提交/安装（spsummon_unverified）。旧平铺写法（特召源 effect 里平铺被召唤卡目标 select_card + effect_*/chain A，可被宏表达）会被硬拒 spsummon_legacy_flat_rejected，请按错误里的 suggestion 改写；同时触发其他卡/多目标/对手选择/泛用任意选卡不适用宏，仍写显式 select_card/place/effect_*/chain 通用写法。"
+    "【唯一 select=assert·2027-01-02】select_card 单合法候选（min=max=1）、唯一 option、只有 yes 或只有 no 的 yn、唯一 position 可以省略步骤；写了就是断言（断言该唯一选择发生）：引擎自动结算不发提示、或提示被 forced/机械/练习层自动代答（没让 flow 消耗该步）都视为断言已满足（flow_assert outcome=pass kind=select_assert）并继续，不因 prompt_mismatch 中断；多 offer 的 select 窗口绝不跳过，写错照样带行号中断。"
+    "【动作无 chain=机械 pass；未声明可选诱发=计划主动答 no·2027-01-02】activate/summon/spsummon/set_*/attack 等动作步没写 chain：该动作结算期间的 select_chain 窗口机械 pass（forced 时取首个 forced），不问 LLM。同一动作结算期引擎问 select_effect_yn（可选诱发）而 flow 没写该效果：活跃 flow 由计划层主动答 no（auto=plan_effect_no, source=flow），不是机械 yes，作者不用写 effect_no；写了 chain 但没选该效果同样答 no；无活跃 flow 覆盖的 yn 窗口才机械默认 yes。select_yesno 机械默认 yes 不变。"
+    "【同卡多效果·effect=N·2027-01-02】同一张卡的多个效果按卡文序号①②③用 effect=N 选（作者主路径）：chain 卡名 effect=2 { effect { ... } } 发第②个效果——编译器按卡牌契约 effect_numbers 把序号映射到引擎 desc，自动适配 select_chain offer 与 select_effect_yn；契约缺失/序号冲突/不存在→带 1-based 行号编译错误，绝不猜 offer 顺序。desc_contains=\"desc=<数字>\" 或 index=N/offer=N 保留为专家层引擎选择器；option 只是 select_option 结算参数、不是效果选择器。中龙（91810826）：②=卡组特招 effect=2、③=战阶二速同调 effect=3；发②写 chain 91810826 effect=2 { effect { spsummon 23657016 { ... } } }；拒②只连锁③写 chain 91810826 effect=3 { effect { ... } }（引擎先问②的 yn 时计划主动答 no）；②后嵌套③写 chain 91810826 effect=2 { effect { chain 91810826 effect=3 { effect { ... } } ... } }。"
+    "【效果特召宏·spsummon·2027-01-01】效果特殊召唤“我知道召哪张卡”且被召唤卡有登场诱发时，在触发它的 activate/chain 的 effect{} 内写 spsummon <card_id|完整卡名> { place … chain <同一张卡> { effect { …它自己的结算… } } }：目标选择被宏吸收、落位写块内普通 place 步骤（不写 place= 头部参数）；登场诱发的 DSL 语义是独立效果发动：chain <同一张卡> = 发动（隐含 yes），空块 {} / pass = 不发动（隐含 no）；不要写 effect_yes/effect_no，也不要写该卡的 select_effect_yn/select_yesno（`auto {}` 已移除）——编译器/执行层自动适配引擎 yn 窗口（空块=不发动，不会被机械默认 yes 激活；chain=发动，不会被机械默认 no 拦住）；特召源自己的选卡/送墓步骤留在宏外、块内只回答被召唤卡的窗口；嵌套宏只能写在 chain 的 effect 内。有当前快照的 compile/dryrun 会用真实引擎有界展开（≤8 次/4s，同一快照）；无快照仅静态预览不能提交/安装（spsummon_unverified）。旧平铺写法（特召源 effect 里平铺被召唤卡目标 select_card + effect_*/chain A，可被宏表达）会被硬拒 spsummon_legacy_flat_rejected，请按错误里的 suggestion 改写；同时触发其他卡/多目标/对手选择/泛用任意选卡不适用宏，仍写显式 select_card/place/effect_*/chain 通用写法。"
     "【行动块】header 后可跟同级 cost { } / chain 卡名 { ... } / effect { ... }（含决策步骤必须写；全自动可省略）；结算顺序=嵌套顺序（chain 内 effect 先结算，外层 effect 后）。"
     "chain 卡名 { ... } 是我方连锁（select_chain 的 chain offer）；opp chain 卡名 { ... } 是预期对手动作（编译 scope+opponent match；on_mismatch=skip|interrupt；对手 cost/effect 是假设，运行期不执行）。opp 只能加在动作头前。"
     "【阶段语义·2027-01-01】phase <name>（Draw/Standby/Main1/Battle/Main2/End，大小写不敏感，只能顶层语句序列）是瞬时转阶段声明/时间点，不是容器：转入后要做的事写成 phase 之后的平级步骤；phase X 无块=只声明转阶段、不做任何事。phase X { ... } 花括号=转入 X 之前的连锁（pre_steps；只能写 chain/chain_pass/opp chain，阶段内行动请写平级，否则报 phase_pre_stmt_invalid）。执行=等待引擎 obs.phase 确认：Draw/Standby/Main1 由引擎自动；Battle/Main2/End 在允许的 select_idle/select_battle 用 battle/mp2/end offer 转入。当前已在 X 直接确认不报错；目标阶段已过报 phase_already_passed，不能从此处转入报 phase_transition_unavailable。等待期间的中间 select_chain 由机械 pass 处理、flow 保持 active（不会因等待而中断）。"
@@ -322,14 +522,14 @@ LLM_FLOW_HINT = (
     "opp phase Battle { ... }（可选参数 on_mismatch=skip|interrupt 直接写在 { 前，如 opp phase Battle on_mismatch=interrupt { ... }；不要写方括号）同样是瞬时转阶段声明：头确认=对方回合 obs.phase 命中 Battle（不再依赖 phase_enter 事件）；花括号=对手进入该阶段前我方的连锁（在之前阶段的 select_chain 窗口执行）；平级步骤=对手进入后我们的行动。示例：phase Draw 换行 chain 绚岚之见神 { effect { option 0 return unknown } }；phase 花括号内也不写 resume。"
     "【phase End / end·2027-01-01】phase End=进入结束阶段（瞬时）；end=回合真正结束（到对方回合），两者是独立步骤。只写 end（前面没有显式 phase End）=语法糖 [phase End, end]（编译器自动展开）。End 阶段行动写在 phase End 之后的平级步骤，最后写 end；只写 end 或不写 End 行动时，执行层对本回合 End 阶段己方 select_chain 机械 pass（end_declared_chain_pass，强制窗口取首个 forced）。end 不再接受花括号（旧 end { ... } 迁移为 phase End { ... } + end）；end 需要我方 End 阶段，否则报 end_not_in_end_phase。"
     "【chain 块合法内容】cost {} / effect {} / chain / opp chain / pass / 平级 place；chain 卡名 无块=只声明发动（可省略花括号）；return unknown 写在产生未知的 effect{} 最后一行（不能裸写在 chain 直接层/文件顶层/phase 直接层：text_scope_violation）。提示步骤（select_card/effect_yes/effect_no/option/position/place/announce 等）不能裸写在 chain 块内——必须包进 effect { ... }（cost 步骤写进 cost { ... }）；也不能写在顶层语句序列或 phase 块直接层，只能写在触发它的 action/chain 的 cost{}/effect{}（或这些块内的 if/while/branch）：文件头裸 select_card 会报 text_scope_violation（这是结算提示步骤，需要外层动作/结算作用域）。正例 chain 卡 { effect { option 0 } }；反例 chain 卡 { option 0 } 会报 chain_unsupported_stmt（chain 块内不支持 'option'…提示步骤请写 effect { … }），这时改语句位置而不是调括号；只有真的缺 } 才报 text_unbalanced；编译器不会自动补 }。"
-    "【逐行动最小结算】每个 activate/summon/spsummon 必须各自推进到结算完成（回到 select_idle/select_battle/duel_end）：用 follow/后续步骤或 auto 覆盖 select_card/option/effect_yes/no/position/place/chain 等结算提示；"
+    "【逐行动最小结算】每个 activate/summon/spsummon 必须各自推进到结算完成（回到 select_idle/select_battle/duel_end）：用 follow/后续步骤（或依赖执行层机械默认，`auto {}` 已移除）覆盖 select_card/option/effect_yes/no/position/place/chain 等结算提示；"
     "否则真实 dryrun 报 resolution_incomplete（带行号）。唯一合法提前结束是 return unknown（写在产生未知的行动 effect{}（或 cost{}）块内最后一条可执行语句；文件顶层/phase 直接层/chain 直接层写会报 text_scope_violation），且只有行动中已实际引入未知信息（抽卡身份/对方隐藏选择）才可截断；"
     "引入未知后运行期在下一结算提示给一次 flow_continue 续写机会。没有单独的 cut/exit op。"
     "【卡指称与消歧】优先级 card_id（密码）> card（精确卡名）> name_contains（子串列表）；card 不再做子串。"
     "可选 zone=/location=（互斥）：hand/deck/monster(4)/spell(8)/field(=场上 12)/grave(16)/banished(32)/extra(64)/field_zone(256)/pendulum(512)；注意 place zone=field 是场地魔法区 256。place 落位只用场上位置：place 序号、place（省略=机械默认）或 zone=monster column=5|6（EMZ 格）；zone=extra(64) 是额外卡组选卡区域（select_card zone=extra 用），不能用于落位。"
     "同名多张用 zone 限定或 index=N/offer=N（0 基：该步选择器+区域+文本过滤后的候选 offer 顺序；attack 先按 prefer 排序；select_card 用 index 时 count 必须为 1 或 min=1）。"
     "无限定且命中候选数超过要消耗的数量 → compile/dryrun 出 card_ref_ambiguous warning（带行号，不失败，提示加 zone/index）；运行期按 offer 顺序取第一个/前 n 个并发 flow_card_ref_ambiguous 事件。"
-    "select_card [names] 是优先顺序+补足；names 元素可混写卡名字符串与整数 card_id（整数按 card_id 匹配，如 select_card [76072561] 或 [76072561, 闪刀姬=零露]）；auto 的 names 同规则。单卡可省略列表：select_card 卡名 / select_card 76072561 等价于 [卡名]/[76072561]（多卡或优先级必须写列表；带 =/空格/括号/# 的卡名仍要双引号）。严格筛选写 card/card_id/name_contains 或 zone+index。"
+    "select_card [names] 是优先顺序+补足；names 元素可混写卡名字符串与整数 card_id（整数按 card_id 匹配，如 select_card [76072561] 或 [76072561, 闪刀姬=零露]）；`select_card names=` 同规则（`auto {}` 已移除）。单卡可省略列表：select_card 卡名 / select_card 76072561 等价于 [卡名]/[76072561]（多卡或优先级必须写列表；带 =/空格/括号/# 的卡名仍要双引号）。严格筛选写 card/card_id/name_contains 或 zone+index。"
     "【select_unselect_card·2027-01-01】Link 素材/SelectSubGroup 等 select_unselect_card prompt 由现有 select_card 步骤回答（不新增 op）：写 `select_card [卡名或id...] count=N zone=...`；引擎按目标卡自动逐个 toggle（u:/us:，已选多出的会取消）并在满足 min/max 后自动 finish，这个多步状态由 flow 运行时内部记账，不需要写多个步骤。候选不足/条件不满足（比如目标卡不在 offers、finishable=false 且无法满足 min）会 step_no_legal_mapping 中断→replan；不要伪造 finish。`count=0` 表示空选择（有 cancel offer 发 cancel，否则 finish）。该 prompt 属结算提示，select_card 步骤必须写在触发行动的 effect{}（cost 写 cost{}）或 follow/后续步骤里，不能文件头/顶层裸写。"
     "【续写·动态 entry（唯一渠道）】手写 resume 渠道已关闭：文本里的裸 resume 报 text_resume_dynamic_only，JSON 的 resume 元数据报 resume_dynamic_only（compile/install 都拒）。flow 文件=纯计划模板，不写 resume。续写：flow_file 指同一模板/库 ref，最终 JSON 顶层写 \"resume\":true,\"entry\":\"<定位器>\"（不复制、不改正文；模板必须不含 resume）。entry 选择器：<op> <卡名|id:<n>> [#N]（同名第 N 个）或 phase <名>；兜底 path:steps[i].follow[j] / n:<N>。"
     "entry 语义=在该步前虚拟插入 resume：entry 之前是已执行上下文（不执行、不重放），之后展平成扁平执行序列（当前块剩余→逐层出块后外层块后续→最外层新步骤）；首步必须回答当前 prompt/offers（choice 可省略由入口推导，写了必须一致）。"
@@ -355,15 +555,17 @@ FLOW_TOOL_HINT = (
     "文件存 data/flow_work/<sid>/ 持久复用（跨回合可见，复盘也能读到）；新草稿写 .flow（3.0 裸正文，自动识别文本）；.json 仍可作兼容输入。"
     "写前先 flow_tool list/read 查看本局已有草稿并复用/增量修改（同一文件可反复 compile）；被打回重试或 fallback 后重新进入 authoring 时，沙箱里的旧草稿仍在，不要无视已有文件从零重写。"
     "路径只允许沙箱内相对 .json/.md/.flow，禁止 ../、绝对路径与盘符。"
-    "【省略与默认链】select_card 省略 count = 引擎固定数量（多选写 count=min|max|N；写了但超出 [min,max] 带行号失败）；单卡糖：select_card 卡名 / select_card 76072561 等价于 select_card [卡名]/[76072561]（单卡可省列表，多卡/优先级必须写 [..]；带 = 等特殊字符的卡名要加双引号）；唯一 option / 只有 yes 的 effect_yn|yesno 自动结算、无需步骤（flow.auto 显式映射是断言不回退）；未写 place/己方 chain 时：经验脚本默认（经同一 dryrun 编译验证，source=exp_default）> 机械默认（source=flow_auto）；compile/dryrun 的 default_chain 字段列出每次接管的 script/confidence/verified_by/尝试次数。"
-    "【效果特召宏·spsummon·2027-01-01】效果特殊召唤“我知道召哪张卡”且被召唤卡有登场诱发时，在触发它的 activate/chain 的 effect{} 内写 spsummon <card_id|完整卡名> { place … chain <同一张卡> { effect { …它自己的结算… } } }：目标选择被宏吸收、落位写块内普通 place 步骤（不写 place= 头部参数）；登场诱发的 DSL 语义是独立效果发动：chain <同一张卡> = 发动（隐含 yes），空块 {} / pass = 不发动（隐含 no）；不要写 effect_yes/effect_no，也不要在 auto 写该卡的 select_effect_yn/select_yesno——编译器/执行层自动适配引擎 yn 窗口并解决 auto 冲突（空块不会被 auto yes 激活，chain 不会被 auto no 拦住）；特召源自己的选卡/送墓步骤留在宏外、块内只回答被召唤卡的窗口；嵌套宏只能写在 chain 的 effect 内。有当前快照的 compile/dryrun 会用真实引擎有界展开（≤8 次/4s，同一快照）；无快照仅静态预览不能提交/安装（spsummon_unverified）。旧平铺写法（特召源 effect 里平铺被召唤卡目标 select_card + effect_*/chain A，可被宏表达）会被硬拒 spsummon_legacy_flat_rejected，请按错误里的 suggestion 改写；同时触发其他卡/多目标/对手选择/泛用任意选卡不适用宏，仍写显式 select_card/place/effect_*/chain 通用写法。"
+    "【子 flow/控制流·2027-01-02】def 顶层定义（编译成功注册本局）+ call local:<name> / call lib:<deck>/<flow_id>/<def_name> 引用；try call <ref> 可选（引擎判不可行跳过记原因）、any { call ...; call ... } 备选挑一（1..8，顺序=优先级，全不可行中断）、try any { ... } 组合、try { ... } 内联块；try/any 不进 chain/effect/cost 结算作用域。有快照的 compile/dryrun 用真实引擎探针选分支（control_probe/control_selections 字段，预算 ≤8 次/4s 每节点），错误带 1-based 行号。"
+    "【省略与默认链】select_card 省略 count = 引擎固定数量（多选写 count=min|max|N；写了但超出 [min,max] 带行号失败）；单卡糖：select_card 卡名 / select_card 76072561 等价于 select_card [卡名]/[76072561]（单卡可省列表，多卡/优先级必须写 [..]；带 = 等特殊字符的卡名要加双引号）；唯一 option / 只有 yes 的 effect_yn|yesno 自动结算、无需步骤（`auto {}` 已移除，机械默认由执行层无条件处理）；未写 place/己方 chain 时：集成方可选提供的默认候选（经同一 dryrun 编译验证，source=exp_default）> 机械默认（source=flow_auto）；compile/dryrun 的 default_chain 字段列出每次接管的 script/confidence/verified_by/尝试次数。"
+    "【效果特召宏·spsummon·2027-01-01】效果特殊召唤“我知道召哪张卡”且被召唤卡有登场诱发时，在触发它的 activate/chain 的 effect{} 内写 spsummon <card_id|完整卡名> { place … chain <同一张卡> { effect { …它自己的结算… } } }：目标选择被宏吸收、落位写块内普通 place 步骤（不写 place= 头部参数）；登场诱发的 DSL 语义是独立效果发动：chain <同一张卡> = 发动（隐含 yes），空块 {} / pass = 不发动（隐含 no）；不要写 effect_yes/effect_no，也不要写该卡的 select_effect_yn/select_yesno（`auto {}` 已移除）——编译器/执行层自动适配引擎 yn 窗口（空块=不发动，不会被机械默认 yes 激活；chain=发动，不会被机械默认 no 拦住）；特召源自己的选卡/送墓步骤留在宏外、块内只回答被召唤卡的窗口；嵌套宏只能写在 chain 的 effect 内。有当前快照的 compile/dryrun 会用真实引擎有界展开（≤8 次/4s，同一快照）；无快照仅静态预览不能提交/安装（spsummon_unverified）。旧平铺写法（特召源 effect 里平铺被召唤卡目标 select_card + effect_*/chain A，可被宏表达）会被硬拒 spsummon_legacy_flat_rejected，请按错误里的 suggestion 改写；同时触发其他卡/多目标/对手选择/泛用任意选卡不适用宏，仍写显式 select_card/place/effect_*/chain 通用写法。"
     "【卡牌契约·2027-01-01】写卡前/遇到连锁卡可用 flow_tool card_info 查契约：{\"flow_tool\":{\"tool\":\"card_info\",\"card\":\"卡名\"}}（也接受 id 密码）；返回 cost 是否选卡、effect 结算会问的 select_card/option/yes-no 顺序与候选范围、触发时点、校准状态；authoring 提示会附当前卡组核心卡紧凑摘要。"
-    "【留存 flow 只读+无注入】{\"flow_tool\":{\"tool\":\"library_list\"}} / {\"flow_tool\":{\"tool\":\"library_read\",\"ref\":\"library:<deck>/<id>\"}} 可读 app/flows 资产与当前 P6 库；执行留存 flow 必须显式提交 flow_file=\"library:<deck>\" 或 \"library:<deck>/<id>\"。"
+    "【留存 flow 只读+无注入】{\"flow_tool\":{\"tool\":\"library_list\"}} / {\"flow_tool\":{\"tool\":\"library_read\",\"ref\":\"library:<deck>/<id>\"}} 可读宿主/内置资产与当前 flow 库；执行留存 flow 必须显式提交 flow_file=\"library:<deck>\" 或 \"library:<deck>/<id>\"。"
     "没有卡组默认 flow 的自动安装/注入：不写 chain/chain_pass 时己方 select_chain 窗口走机械默认（非 forced pass / 首个 forced），不会替你连锁；combo 要自己写 chain 并把连锁卡自己的结算选择写全（如交闪上连锁连刀：先写连刀自己送墓场上卡的 select_card，再用 spsummon <闪刀姬卡号> { place … chain <同一卡号> { effect { ... } } } 写效果特召与被召唤卡触发结算；不发动其可选登场诱发用空块）。"
+    "【唯一 select=assert / 动作无 chain / 未声明 yn·2027-01-02】唯一/forced 窗口的 select 步骤可省；写了=断言，引擎自动结算或被 forced/机械/练习层代答都视为已满足并继续（多 offer 绝不跳过）。动作步没写 chain → 结算期 select_chain 机械 pass，不问 LLM；select_effect_yn 未声明的可选诱发由活跃 flow 主动答 no（auto=plan_effect_no；无 flow 覆盖时才机械默认 yes）；select_yesno 默认 yes 不变。同一张卡多个效果用 effect=N（卡文序号①②③，如 chain 91810826 effect=2）指定；desc_contains=\"desc=<数字>\" 或 index=N 降为专家层引擎选择器；option 不是效果选择器；特招宏吸收 yn（作者不写 effect_yes/no）。"
     "对方回合的 chain/chain_pass 必须写进 flow（对方回合窗口同样遵循 flow > policy/response/phase plan > 机械 pass/forced-first 的顺序；写了什么打什么，没写的层自动 pass）。"
     "【flow_tool·动态 entry】{\"flow_tool\":{\"tool\":\"compile\"|\"dryrun\"|\"install\",\"path\":\"xxx.flow\",\"resume\":true,\"entry\":\"activate 卡名#1\"}} 可预演同一模板的动态续写（模板文件本身不含 resume；手写 resume 文件会被拒 text_resume_dynamic_only）；结果带 resume_entry{entry_resolved,skeleton,skeleton_verified,evidence,suffix_verified}，错误带行号。write 仍用 from_library/library_ref 复制副本（库模板只读）；compile/dryrun 不写库；最终提交仍用 flow_file + resume/entry。"
     "【flow_tool·write 示例·from_library】{\"flow_tool\":{\"tool\":\"write\",\"path\":\"copy.flow\",\"from_library\":\"library:<deck>/<id>\"}}（不写 content：把库正文复制到沙箱，再只改缺失卡 1-2 步；别名 library_ref/copy/copy_from 同义；直接写 content 也可）。"
-    "【书写 skill·ygo-flow-dsl】主册随 flow_authoring 自动注入；完整语法/动作连锁/控制流/resume+entry/资产复用/真实排错见分册，按需在最终 JSON 附 \"load_skill\":\"ygo-flow-dsl-syntax\"（或 -actions / -control / -resume / -assets / -troubleshooting；下一轮注入；本次仍须给合法 flow_file）。卡指称优先写 card_id（数字密码，从 observation 的 id / 卡牌契约 / card_info 取）；用卡名时特殊字符（=、空格、括号、#）必须加双引号；select_card 与 auto 的 names= 也接受整数 card_id（整数按 card_id 匹配）；当前 prompt 是 select_unselect_card 时仍写 select_card（一次性目标选择，运行时自动 toggle→finish）。"
+    "【书写 skill·ygo-flow-dsl】主册随 flow_authoring 自动注入；完整语法/动作连锁/控制流/resume+entry/资产复用/真实排错见分册，按需在最终 JSON 附 \"load_skill\":\"ygo-flow-dsl-syntax\"（或 -actions / -control / -resume / -assets / -troubleshooting；下一轮注入；本次仍须给合法 flow_file）。卡指称优先写 card_id（数字密码，从 observation 的 id / 卡牌契约 / card_info 取）；用卡名时特殊字符（=、空格、括号、#）必须加双引号；select_card 的 names= 也接受整数 card_id（整数按 card_id 匹配；`auto {}` 已移除）；当前 prompt 是 select_unselect_card 时仍写 select_card（一次性目标选择，运行时自动 toggle→finish）。"
 )
 
 
@@ -861,12 +1063,41 @@ def _ambiguity_warning(step, prompt, cands, want, obs=None, kind="card"):
     for o in cands[:6]:
         nm = _offer_name(o) or "?"
         zs = sorted(card_offer_zones(o, obs))
-        shown.append("%s(%s)" % (nm, o.get("id")) + ("[%s]" % ",".join(str(z) for z in zs) if zs else ""))
-    return {"code": "card_ref_ambiguous", "kind": kind,
-            "message": ("卡指称命中 %d 个 offer（需要 %d 个）：%s；未写 zone/location 或 index/offer，"
-                        "按 offer 顺序取前 %d 个。同名多张请加 zone=hand/field/grave... "
-                        "或 index=N（0 基 offer 序号）消歧" % (len(cands), want, "、".join(shown), want)),
-            "prompt": prompt, "candidates": [str(o.get("id")) for o in cands[:8]]}
+        _dsc = o.get("desc")
+        shown.append("%s(%s)" % (nm, o.get("id"))
+                     + ("[%s]" % ",".join(str(z) for z in zs) if zs else "")
+                     + (" desc=%s" % _dsc if _dsc is not None else ""))
+    # 2027-01-02 chain-effect identity: the SAME card can offer several
+    # activatable effects (different desc) in one select_chain window.  Say so
+    # explicitly and teach the real selectors instead of only 'same name'.
+    _by_card = {}
+    for o in cands:
+        _key = (str(_offer_card_id(o)), str(_offer_name(o)))
+        _by_card.setdefault(_key, set()).add(str(o.get("desc")))
+    _same_card_multi = any(len(v) > 1 for v in _by_card.values())
+    if _same_card_multi and (prompt == "select_chain" or kind == "chain"):
+        _msg = ("同一张卡有多个可发动效果（%d 个 offer，desc 不同）：%s；"
+                "请用 chain 卡名 effect=N（N=卡文效果序号①②③，见卡契约/flow_tool card_info）"
+                "指定要发动的效果；专家层可用 desc_contains=\"desc=<数字>\" 或 index=N/offer=N"
+                "（0 基 offer 序号）；option 只用于 select_option 结算参数、不是效果选择器；"
+                "select_effect_yn 由计划驱动（选了该效果=yes，未选=no）"
+                % (len(cands), "、".join(shown)))
+    else:
+        _msg = ("卡指称命中 %d 个 offer（需要 %d 个）：%s；未写 zone/location 或 index/offer，"
+                "按 offer 顺序取前 %d 个。同名多张请加 zone=hand/field/grave... "
+                "或 index=N（0 基 offer 序号）消歧；同一张卡的多个可发动效果"
+                "（select_chain）用 chain 卡名 effect=N（卡文序号①②③）或专家层"
+                "desc_contains=\"desc=<数字>\"/index=N 指定"
+                % (len(cands), want, "、".join(shown), want))
+    _cands = []
+    for o in cands[:8]:
+        _c = {"id": str(o.get("id"))}
+        if o.get("desc") is not None:
+            _c["desc"] = o.get("desc")
+        _cands.append(_c)
+    return {"code": "card_ref_ambiguous", "kind": kind, "message": _msg,
+            "prompt": prompt, "candidates": [str(o.get("id")) for o in cands[:8]],
+            "candidates_detail": _cands}
 OP_EXTRA_FIELDS = {
     "attack": ("prefer", "direct_only"),
     "activate": ("desc_contains",),
@@ -877,7 +1108,10 @@ OP_EXTRA_FIELDS = {
     # ordinal; zone/location + column/sequence + player filter the offer labels
     # (选择区域 玩家N 位置L 格S); places = multi-select list of such selectors.
     "place": ("place", "places", "zone", "location", "column", "sequence", "player"),
-    "chain": ("desc_contains",),
+    # 2027-01-02: effect=N = 1-based card-text effect ordinal (①②③), resolved
+    # through the card contract's effect_numbers -> engine desc.  Keep
+    # desc_contains/index as expert engine-layer selectors.
+    "chain": ("desc_contains", "effect"),
 }
 
 
@@ -1196,6 +1430,10 @@ def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False, in_effec
             errors.append(w + " must be an object")
             continue
         op = step.get("op")
+        if ctx.get("in_def") and op in ("phase", "end"):
+            errors.append(w + ": def_phase_forbidden: 子 flow（def）限定单一 phase 内，"
+                          "禁止 phase/end（转阶段是主 flow 的能力）")
+            continue
         if op == ("spsummon" + "_effect"):
             errors.append(w + ": legacy_op_name: spsummon_effect 已改名为 spsummon"
                           "（2027-01-01）：effect{{}} 内的效果特召宏写 spsummon <卡号|卡名> {{ ... }}，"
@@ -1345,6 +1583,96 @@ def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False, in_effec
                     if k in step and not isinstance(step.get(k), str):
                         errors.append(w + "." + k + " must be a string")
             continue
+        if op == "call":
+            # 2027-01-02 sub-flow RFC §1: reference node (expanded at compile).
+            for k in step:
+                if k not in ("op", "ref", "note", "when"):
+                    errors.append(w + ": field %r not allowed for op call" % k)
+            _info, _code = flow_subflow.parse_ref(step.get("ref"))
+            if _code is not None:
+                errors.append(w + ".ref: %s: call 引用非法（%r）；应为 local:<name> 或 "
+                              "lib:<deck>/<flow_id>/<def_name>" % (_code, step.get("ref")))
+            _validate_when(step.get("when"), w + ".when", errors)
+            if "note" in step and not isinstance(step.get("note"), str):
+                errors.append(w + ".note must be a string")
+            ctx["n"] = ctx.get("n", 0) + 1
+            if ctx["n"] > MAX_STEPS:
+                errors.append(w + ": more than %d steps" % MAX_STEPS)
+            continue
+        if op in ("try", "any"):
+            # 2027-01-02 control-flow RFC §2: plan-level control nodes.
+            if in_effect:
+                errors.append(w + ": text_control_scope: try/any 是计划层控制节点，"
+                              "不能写在动作/连锁的结算作用域（effect/cost/follow）内；"
+                              "可选/备选行动写在主 flow/def 体/phase 平级/if/while/branch 里")
+                continue
+            if op == "try":
+                for k in step:
+                    if k not in ("op", "body", "steps", "note") and not str(k).startswith("_"):
+                        errors.append(w + ": field %r not allowed for op try" % k)
+                _body = step.get("body")
+                _tsteps = step.get("steps")
+                if _body is not None and _tsteps is not None:
+                    errors.append(w + ": try 不能同时有 body 与 steps")
+                if isinstance(_body, dict):
+                    if _body.get("op") != "call":
+                        errors.append(w + ".body: try body 必须是 call 步骤（模板形态）")
+                    else:
+                        for k in _body:
+                            if k not in ("op", "ref", "note", "when"):
+                                errors.append(w + ".body: field %r not allowed for call" % k)
+                        _info, _code = flow_subflow.parse_ref(_body.get("ref"))
+                        if _code is not None:
+                            errors.append(w + ".body.ref: %s: call 引用非法（%r）；应为 "
+                                          "local:<name> 或 lib:<deck>/<flow_id>/<def_name>"
+                                          % (_code, _body.get("ref")))
+                elif isinstance(_tsteps, list):
+                    if not _tsteps:
+                        errors.append(w + ".steps: try 块不能为空")
+                    else:
+                        _walk_steps(_tsteps, w + ".steps", ctx, errors, depth + 1,
+                                    in_effect=in_effect)
+                else:
+                    errors.append(w + ": try 需要 body call 或 steps 列表")
+            else:
+                for k in step:
+                    if k not in ("op", "branches", "note") and not str(k).startswith("_"):
+                        errors.append(w + ": field %r not allowed for op any" % k)
+                _br = step.get("branches")
+                if not isinstance(_br, list) or not _br:
+                    errors.append(w + ": empty_any_block: any 至少要有一个 call 分支")
+                elif len(_br) > 8:
+                    errors.append(w + ": any_too_many_branches: any 分支数超过上限 8（与探测预算一致）")
+                else:
+                    for bi, b in enumerate(_br):
+                        bw = "%s.branches[%d]" % (w, bi)
+                        if not isinstance(b, dict):
+                            errors.append(bw + " must be an object")
+                            continue
+                        if b.get("op") == "call":
+                            for k in b:
+                                if k not in ("op", "ref", "note", "when"):
+                                    errors.append(bw + ": field %r not allowed for call" % k)
+                            _info, _code = flow_subflow.parse_ref(b.get("ref"))
+                            if _code is not None:
+                                errors.append(bw + ".ref: %s: call 引用非法（%r）" % (_code, b.get("ref")))
+                        elif isinstance(b.get("steps"), list):
+                            for k in b:
+                                if k not in ("steps", "note", "when") and not str(k).startswith("_"):
+                                    errors.append(bw + ": field %r not allowed for expanded any branch" % k)
+                            if not b["steps"]:
+                                errors.append(bw + ".steps: any 分支展开后不能为空")
+                            else:
+                                _walk_steps(b["steps"], bw + ".steps", ctx, errors, depth + 1,
+                                            in_effect=in_effect)
+                        else:
+                            errors.append(bw + ": any 分支必须是 call 语句（模板）或展开后的 steps 列表")
+            if "note" in step and not isinstance(step.get("note"), str):
+                errors.append(w + ".note must be a string")
+            ctx["n"] = ctx.get("n", 0) + 1
+            if ctx["n"] > MAX_STEPS:
+                errors.append(w + ": more than %d steps" % MAX_STEPS)
+            continue
         if op not in PRIMITIVE_OPS:
             errors.append(w + ": unknown op %r" % (op,))
             continue
@@ -1413,6 +1741,22 @@ def _walk_steps(steps, where, ctx, errors, depth, allow_opponent=False, in_effec
             info = _check_card_ref(step, w, _rctx, errors)
         elif op in ("attack", "activate"):
             pass  # no selector: "any" is allowed
+        if op == "chain" and "effect" in step:
+            # 2027-01-02 card-text effect ordinal: syntax + contract resolution.
+            # The engine desc is resolved from the card contract's effect_numbers
+            # (Lua SetDescription offset -> card-text ①②③).  Missing contract /
+            # conflicting ordinal is a hard compile error with the step's line;
+            # it NEVER falls back to the first chain offer.
+            _eok = flow_effect.validate_chain_effect(step, w, errors)
+            if _eok:
+                _ecid = info.get("id") if isinstance(info, dict) else step.get("card_id")
+                if isinstance(_ecid, int) and not isinstance(_ecid, bool):
+                    _er = flow_effect.resolve(_ecid, step.get("effect"))
+                else:
+                    _er = flow_effect.resolve_step_effect(step)
+                if not _er.get("ok"):
+                    errors.append(w + ".effect: " + str(_er.get("reason") or "effect_unresolved")
+                                  + ": " + str(_er.get("message") or ""))
         _check_step_types(op, info, w, errors)
         if op == "attack":
             if step.get("prefer") not in (None, "max_atk", "min_atk", "first"):
@@ -1821,6 +2165,12 @@ def validate_resolution_completeness(doc, errors):
                     if isinstance(case, dict):
                         walk(case.get("steps"), "%s.cases[%d].steps" % (w, ci))
                 walk(step.get("default"), w + ".default")
+            elif op == "try":
+                walk(step.get("steps"), w + ".steps")
+            elif op == "any":
+                for bi, b in enumerate(step.get("branches") or []):
+                    if isinstance(b, dict) and isinstance(b.get("steps"), list):
+                        walk(b["steps"], "%s.branches[%d].steps" % (w, bi))
 
     walk(doc.get("steps"), "steps")
 
@@ -1913,6 +2263,14 @@ def plan_shape(doc, opponent_response=False):
                     if isinstance(case, dict):
                         walk(case.get("steps"), "%s.cases[%d].steps" % (w, ci), anchored)
                 walk(step.get("default"), w + ".default", anchored)
+            elif op == "try":
+                # 2027-01-02 control-flow RFC §2.5: committed actions inside
+                # try/any branches count toward plan_shape.
+                walk(step.get("steps"), w + ".steps", anchored)
+            elif op == "any":
+                for bi, b in enumerate(step.get("branches") or []):
+                    if isinstance(b, dict) and isinstance(b.get("steps"), list):
+                        walk(b["steps"], "%s.branches[%d].steps" % (w, bi), anchored)
 
     walk(doc.get("steps"), "steps", False)
     has_action = any(p["op"] in COMMITTED_ACTION_OPS for p in prims)
@@ -1933,7 +2291,7 @@ def plan_shape(doc, opponent_response=False):
 def validate_plan_meaning(doc, errors, allow_short=False, allow_chain_only=False):
     """Reject trivial prompt-only flows (single_step_flow) with a located error.
 
-    allow_short=True is passed only when the manager is authoring a
+    allow_short=True is passed only when the integrating host is authoring a
     continuation/replan at a resolution prompt (legal unknown cut / mid-action
     replan).  Even then the caller must prove with the real-engine dryrun that
     the flow advances the interrupted action to settlement; see
@@ -1948,6 +2306,12 @@ def validate_plan_meaning(doc, errors, allow_short=False, allow_chain_only=False
     """
     shape = plan_shape(doc, opponent_response=bool(allow_chain_only))
     if not shape["trivial"] or allow_short:
+        return shape
+    # 2027-01-02 sub-flow RFC §1.1: a def-only file is a legal library
+    # def-container template, not a submitted main flow.  The plan-shape gate
+    # applies to execution/submission (install refuses a def-only main flow);
+    # template compile must stay green so defs can register and be called.
+    if isinstance(doc.get("defs"), dict) and doc.get("defs") and not doc.get("steps"):
         return shape
     n = shape["n_primitives"]
     if n <= 1:
@@ -2015,7 +2379,7 @@ def validate_flow(doc, deck=None, card_db=None, deck_ids=None, strict_completene
     if doc.get("auto") not in (None, {}):
         errors.append("auto_removed: flow.auto 已移除（2027-01-01）：机械默认由执行层无条件处理"
                       "（select_card count=min / select_option index=0 / select_position "
-                      "face_up_attack / select_place 首个合法落位 / select_yesno、select_effect_yn 默认 yes）；"
+                      "face_up_attack / select_place 首个合法落位 / select_yesno 默认 yes；select_effect_yn 仅无活跃 flow 覆盖时默认 yes，活跃 flow 未声明的可选诱发由计划主动答 no）；"
                       "非机械决策请写显式步骤或 chain")
     if doc.get("response") is not None:
         errors.extend(response_plan_errors(doc.get("response"), "response"))
@@ -2034,12 +2398,34 @@ def validate_flow(doc, deck=None, card_db=None, deck_ids=None, strict_completene
         else:
             errors.append("resolution_fallback must be a mode string or object")
     ctx = {"card_db": card_db, "deck_ids": deck_ids, "n": 0}
-    if "steps" not in doc:
+    # 2027-01-02 sub-flow RFC §1: defs are top-level named single-phase
+    # fragments; a def-only file is a legal library def-container asset
+    # (submitting it as a main flow still hits the plan-shape gate).
+    _defs = doc.get("defs")
+    _has_defs = isinstance(_defs, dict) and bool(_defs)
+    if "steps" not in doc and not _has_defs:
         errors.append("steps is required")
     else:
-        _walk_steps(doc.get("steps"), "steps", ctx, errors, 0)
-        if ctx.get("n", 0) == 0:
+        _walk_steps(doc.get("steps") or [], "steps", ctx, errors, 0)
+        if ctx.get("n", 0) == 0 and not _has_defs:
             errors.append("flow needs at least one primitive step")
+    if _defs is not None:
+        if not isinstance(_defs, dict):
+            errors.append("defs must be an object mapping def name -> {steps:[...]}")
+        else:
+            for _dn, _dd in _defs.items():
+                _dw = "defs.%s" % _dn
+                if not isinstance(_dn, str) or not flow_subflow.DEF_NAME_RE.match(_dn):
+                    errors.append(_dw + ": def_name_invalid: def 名须匹配 "
+                                  "^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+                if (not isinstance(_dd, dict) or not isinstance(_dd.get("steps"), list)
+                        or not _dd.get("steps")):
+                    errors.append(_dw + ".steps: def_empty: def 体必须是非空步骤列表")
+                    continue
+                _dctx = dict(ctx)
+                _dctx["in_def"] = True
+                _dctx["n"] = 0
+                _walk_steps(_dd["steps"], _dw + ".steps", _dctx, errors, 0)
     if errors:
         raise FlowError(errors)
     if strict_completeness:
@@ -2900,7 +3286,7 @@ def _phase_confirm_frame(state, st, f, obs, prompt, detail):
                                   "owner": f.get("owner") or "you"}
     if (f.get("phase") == "End" and (f.get("owner") or "you") == "you"):
         # 2027-01-01: entering End Phase is the moment that declares "no
-        # End-phase chain by default"; the manager marks end_declared_turn.
+        # End-phase chain by default"; the integrating host marks end_declared_turn.
         try:
             state["_end_phase_entered"] = {"turn": (obs or {}).get("turn"),
                                            "at": prompt}
@@ -3167,6 +3553,105 @@ def _atk(o):
     return int(m.group(1)) if m else 0
 
 
+def _offer_effect_desc(o):
+    """Engine effect description of a chain offer (int), or None."""
+    if not isinstance(o, dict):
+        return None
+    d = o.get("desc")
+    if isinstance(d, bool):
+        d = None
+    if isinstance(d, int):
+        return d
+    if isinstance(d, str) and d.strip().lstrip("-").isdigit():
+        return int(d.strip())
+    m = re.search(r"\bdesc=(-?\d+)", str(o.get("label") or ""))
+    return int(m.group(1)) if m else None
+
+
+def _chain_effect_target(step, cands=None, obs=None):
+    """Contract resolution of a chain step's effect=N: {ok, desc, trigger, ...}."""
+    if not isinstance(step, dict) or step.get("effect") is None:
+        return {"ok": False, "reason": "no_effect_selector"}
+    cid = step.get("card_id")
+    if not isinstance(cid, int) or isinstance(cid, bool):
+        cid = None
+    if cid is None:
+        for o in (cands or []):
+            cid = _offer_card_id(o)
+            if cid is not None:
+                break
+    if cid is None:
+        cid = flow_effect.card_id_for_name(step.get("card"))
+    if cid is None:
+        return {"ok": False, "reason": "effect_number_card_unknown",
+                "message": "effect=N 无法确定卡号"}
+    return flow_effect.resolve(cid, step.get("effect"))
+
+
+def _chain_effect_yn_decision(step, prompt, params, offers, obs=None):
+    """Plan-driven answer for a chain effect=N at an effect_yes/no window.
+
+    Returns ("yes" | "no" | None, detail).  None = not this step's window.
+    Rules (same in flow-engine.ts dryrun):
+      * prompt desc == this effect's desc -> yes
+      * prompt desc is another effect's desc of the same card -> no
+      * generic/system prompt (e.g. 221): our effect is a trigger -> yes,
+        otherwise the engine is asking a different (trigger) effect -> no
+      * contract missing/unresolved -> fail closed: no (never guess yes)
+    """
+    if not isinstance(step, dict) or step.get("op") != "chain":
+        return None, ""
+    if step.get("effect") is None:
+        return None, ""
+    if prompt not in ("select_effect_yn", "select_yesno"):
+        return None, ""
+    pc = (params or {}).get("card")
+    if not isinstance(pc, dict):
+        return None, ""
+    has_yes = any(isinstance(o, dict) and str(o.get("id")) == "yes" for o in (offers or []))
+    has_no = any(isinstance(o, dict) and str(o.get("id")) == "no" for o in (offers or []))
+    if not (has_yes or has_no):
+        return None, ""
+    try:
+        if not _card_selector_matches({"kind": "chain", "card": pc}, step, obs):
+            return None, ""
+    except Exception:
+        return None, ""
+    cid = step.get("card_id")
+    if not isinstance(cid, int) or isinstance(cid, bool):
+        cid = None
+    if cid is None:
+        cid = _offer_card_id({"card": pc})
+    if cid is None:
+        cid = flow_effect.card_id_for_name(step.get("card"))
+    if cid is None:
+        return ("no" if has_no else None), "effect=%s 无法确定卡号，按计划拒绝" % step.get("effect")
+    r = flow_effect.resolve(cid, step.get("effect"))
+    if not r.get("ok"):
+        return (("no" if has_no else None),
+                "effect=%s 契约无法解析（%s），按计划拒绝该 yn 窗口"
+                % (step.get("effect"), r.get("reason")))
+    ed = int(r["desc"])
+    pdesc = (params or {}).get("desc")
+    if isinstance(pdesc, bool):
+        pdesc = None
+    try:
+        pdesc = int(pdesc) if pdesc is not None else None
+    except Exception:
+        pdesc = None
+    if pdesc is not None and pdesc == ed:
+        return "yes", "yn desc=%d 就是计划选定的效果%d" % (ed, int(r.get("number") or 0))
+    if pdesc is not None and pdesc != ed and pdesc in (r.get("all_descs") or []):
+        # Explicitly another numbered effect of this card -> not selected.
+        return ("no" if has_no else None), "yn desc=%d 是这张卡另一个效果的问句（计划选的是 desc=%d）" % (pdesc, ed)
+    if r.get("trigger"):
+        return ("yes" if has_yes else None), ("引擎系统问句 desc=%s 问的是诱发类效果；计划选定的效果%d"
+                                             "就是诱发效果 -> yes" % (pdesc, int(r.get("number") or 0)))
+    return (("no" if has_no else None),
+            "引擎系统问句 desc=%s 问的是诱发类效果，而计划选定的效果%d是%s（非诱发）-> no"
+            % (pdesc, int(r.get("number") or 0), r.get("mode") or "?"))
+
+
 def _match_kind_offer_ex(step, prompt, offers, obs=None):
     """(matched offer, ambiguity warning or None)."""
     op = step.get("op")
@@ -3189,6 +3674,15 @@ def _match_kind_offer_ex(step, prompt, offers, obs=None):
         if needle:
             cands = [o for o in cands if needle in str(o.get("label") or "")
                      or needle in str(_offer_card(o).get("name") or "")]
+    if op == "chain" and step.get("effect") is not None:
+        # 2027-01-02: effect=N selects the card-text effect by its engine
+        # description (contract effect_numbers).  Match the offer desc exactly;
+        # an unresolvable ordinal matches nothing (fail closed, no index guess).
+        _et = _chain_effect_target(step, cands, obs)
+        if not _et.get("ok"):
+            return None, None
+        _ed = int(_et["desc"])
+        cands = [o for o in cands if _offer_effect_desc(o) == _ed]
     if op == "attack":
         if step.get("direct_only"):
             cands = [o for o in cands if "可直接攻击" in str(o.get("label") or "")]
@@ -3731,7 +4225,19 @@ def execute_step(step, prompt, params, offers, obs=None):
         # the chain step's card and a yes offer exists.  A window for another
         # card (no identity match) is left to flow.auto / the normal path.
         _pc = (params or {}).get("card")
-        if (isinstance(_pc, dict)
+        if step.get("effect") is not None:
+            # 2027-01-02: an explicit effect=N chain is plan-driven at yn windows
+            # too.  Our effect -> yes (consumes the chain step); an unselected
+            # effect of the same card (e.g. trigger e2 while the plan only wants
+            # quick effect e3) -> no WITHOUT consuming the pending chain step
+            # (try_execute turns effect_yn_no into auto=plan_effect_no).
+            _yd, _ydet = _chain_effect_yn_decision(step, prompt, params, offers, obs)
+            if _yd == "yes":
+                return {"ok": True, "choice": ["yes"],
+                        "detail": "chain effect=%s plan effect_yes (%s)" % (step.get("effect"), _ydet)}
+            if _yd == "no":
+                return {"ok": False, "effect_yn_no": True, "detail": _ydet}
+        elif (isinstance(_pc, dict)
                 and any(isinstance(o, dict) and str(o.get("id")) == "yes"
                         for o in (offers or []))):
             try:
@@ -3851,6 +4357,22 @@ def mechanic_auto(prompt, params, offers, obs=None):
     return None
 
 
+def plan_declines_effect_yn(offers):
+    """True when a select_effect_yn window is a real optional-trigger decision.
+
+    Both yes and no offers must exist.  A unique-offer window is forced
+    (forced_unique) and stays outside the plan-decline rule.  Per the 2027-01-02
+    user ruling an ACTIVE flow answers an unwritten optional trigger window with
+    an explicit plan-driven no (auto=plan_effect_no, source=flow), never via the
+    global mechanical default yes.  With no active flow the mechanical yes stays.
+    """
+    ids = set()
+    for o in (offers or []):
+        if isinstance(o, dict) and o.get("id") is not None:
+            ids.add(str(o.get("id")))
+    return "yes" in ids and "no" in ids
+
+
 def execute_auto(auto, prompt, params, offers, obs=None):
     auto = auto or {}
     params = params or {}
@@ -3907,7 +4429,7 @@ def step_targets_prompt(step, prompt):
 def select_chain_offer_for(step, offers, obs=None):
     """0.7.3.7: return the chain offer the flow's next step would answer, or None.
 
-    Side-effect free: used by the manager to decide whether to give a
+    Side-effect free: used by the integrating host to decide whether to give a
     select_chain window to the flow (pre-written self-chain combo) or fall back
     to the normal single-step LLM (F-01)."""
     if not isinstance(step, dict):
@@ -3953,7 +4475,7 @@ def _bailout_blocked(step, prompt, obs, auto=True):
 
 
 def try_execute(state, prompt, params, offers, obs, bailout=False, bailout_auto=None,
-                opp_actions=None):
+                opp_actions=None, auto_answers=None, prev_obs=None):
     """Map the next step (or auto sub-decision) to the current legal offers.
 
     Returns {"kind": "done"} | {"kind": "step", choice, step, detail} |
@@ -3965,7 +4487,28 @@ def try_execute(state, prompt, params, offers, obs, bailout=False, bailout_auto=
     while skipped <= MAX_STEPS:
         step = peek(state, obs, prompt=prompt, opp_actions=opp_actions)
         if step is None:
+            # 2027-01-02 user ruling (compiler answers optional triggers no):
+            # the action is still in flight (open_actions) but the plan has no
+            # remaining step; an optional select_effect_yn is NOT a reason to
+            # interrupt or to fall back to mechanical yes -- the active flow
+            # explicitly declines it (source=flow, auto=plan_effect_no).
+            if (prompt == "select_effect_yn" and plan_declines_effect_yn(offers)
+                    and isinstance(state.get("open_actions"), list)
+                    and state.get("open_actions")):
+                state["auto_executed"] = int(state.get("auto_executed", 0)) + 1
+                return {"kind": "auto", "choice": ["no"], "auto": "plan_effect_no",
+                        "source": "flow",
+                        "detail": ("active flow action settlement with no remaining step: "
+                                   "unwritten optional select_effect_yn answered no (plan-driven)")}
             return {"kind": "done"}
+        if step.get("op") in ("try", "any"):
+            # 2027-01-02 control-flow RFC §2.3: the integrating host resolves control
+            # nodes against the live snapshot BEFORE try_execute.  Reaching
+            # here means an unresolved control node (wiring error / derive on
+            # an unresolved template): interrupt, never guess a branch.
+            return {"kind": "interrupt", "reason": "control_node_unresolved",
+                    "step": step,
+                    "detail": "try/any 控制节点未解析：运行期/提交层应先按当前快照探针选中分支"}
         _direct_phase = bool(current_phase_anchor(state))
         if step.get("op") == "phase":
             # NOTE: a waiting phase (not reached yet) is NOT returned here: an
@@ -4117,6 +4660,64 @@ def try_execute(state, prompt, params, offers, obs, bailout=False, bailout_auto=
         res = execute_step(step, prompt, params, offers, obs)
         if res.get("ok"):
             return _complete_flow_step(state, step, res, prompt, obs, _direct_phase)
+        if res.get("effect_yn_no"):
+            # 2027-01-02 plan-driven yn: the explicit chain effect=N target is
+            # NOT the effect the engine is asking about (same card, another
+            # effect).  Decline this window; the pending chain step stays for
+            # its own select_chain window.  This is not a mechanic default and
+            # never consumes the step.
+            return {"kind": "auto", "choice": ["no"], "auto": "plan_effect_no",
+                    "source": "flow",
+                    "detail": res.get("detail") or "explicit chain effect plan declines this yn window"}
+        # 2027-01-02 unique-select = assert (user ruling): a written select step
+        # for a forced/unique window whose prompt was already answered by an
+        # automatic layer (practice forced offer / forced unique / mechanic /
+        # policy / exp default) -- or whose result the observation already
+        # proves (engine auto-settled it without a prompt) -- is SATISFIED.
+        # Advance and continue; never interrupt with prompt_mismatch.  Only
+        # single/forced windows and select-family steps are eligible; a
+        # multi-offer window or any other step keeps the no-skip rule.
+        _sat = _select_assert_satisfied(step, prompt, offers, obs, auto_answers,
+                                       prev_obs=prev_obs)
+        if _sat is not None:
+            _sat = dict(_sat)
+            _sat.update({"outcome": "pass", "kind": "select_assert",
+                         "id": step.get("id"),
+                         "label": step.get("label") or ("select %s" % step.get("op")),
+                         "message": ("唯一/强制选择已由自动层或引擎结算满足；"
+                                     "按 assert 通过并继续 flow"),
+                         "step_op": step.get("op"), "at_prompt": prompt})
+            # 2027-01-02 spectator/UI additive: the satisfied checkpoint keeps
+            # its source location and card identity so the event can show
+            # 第N步 自动满足(assert) with the exact step (never a guess).
+            if step.get("_src_path"):
+                _sat["step_path"] = step.get("_src_path")
+            _sat_names = []
+            for _nk in ("names", "name_contains", "text_contains"):
+                _nv = step.get(_nk)
+                if isinstance(_nv, list):
+                    for _nx in _nv:
+                        if _nx not in (None, "") and _nx not in _sat_names:
+                            _sat_names.append(_nx)
+                elif _nv not in (None, ""):
+                    if _nv not in _sat_names:
+                        _sat_names.append(_nv)
+            for _nk in ("card", "card_id", "name"):
+                _nv = step.get(_nk)
+                if _nv in (None, ""):
+                    continue
+                if isinstance(_nv, list):
+                    for _nx in _nv:
+                        if _nx not in (None, "") and _nx not in _sat_names:
+                            _sat_names.append(_nx)
+                elif _nv not in _sat_names:
+                    _sat_names.append(_nv)
+            if _sat_names:
+                _sat["step_names"] = list(_sat_names)[:8]
+            state.setdefault("_assert_results", []).append(_sat)
+            advance(state)
+            skipped += 1
+            continue
         if bailout and _bailout_blocked(step, prompt, obs, auto=(True if bailout_auto is None else bool(bailout_auto))):
             # 0.7.43 flow bailout: the card is right there but no legal offer maps
             # (activation condition unmet, zone full, ...).  Do not silently skip
@@ -4127,6 +4728,18 @@ def try_execute(state, prompt, params, offers, obs, bailout=False, bailout_auto=
         if step_targets_prompt(step, prompt):
             return {"kind": "interrupt", "reason": "step_no_legal_mapping",
                     "step": step, "detail": "no legal offer maps to this step"}
+        if prompt == "select_effect_yn" and plan_declines_effect_yn(offers):
+            # 2027-01-02 user ruling: an ACTIVE flow that did not write this
+            # optional trigger (action step without chain, or an explicit chain
+            # for another effect) answers the yn window with an explicit no.
+            # This is plan-driven (source=flow, auto=plan_effect_no) and is
+            # checked BEFORE the mechanical default yes; the global mechanic
+            # default itself is unchanged for windows without an active flow.
+            state["auto_executed"] = int(state.get("auto_executed", 0)) + 1
+            return {"kind": "auto", "choice": ["no"], "auto": "plan_effect_no",
+                    "source": "flow",
+                    "detail": ("active flow did not declare this optional effect: "
+                               "select_effect_yn answered no (plan-driven, not mechanic yes)")}
         if prompt in AUTO_PROMPTS:
             # 2027-01-01 flow.auto removed: unconditional mechanic defaults
             # (select_card count=min / option 0 / position face_up_attack /
@@ -4330,6 +4943,16 @@ def step_path_of(doc, target):
             r = walk(s.get("default"), w + ".default")
             if r:
                 return r
+            body = s.get("body")
+            if isinstance(body, dict) and body is target:
+                return w + ".body"
+            for bi, b in enumerate(s.get("branches") or []):
+                if isinstance(b, dict):
+                    if b is target:
+                        return "%s.branches[%d]" % (w, bi)
+                    r = walk(b.get("steps"), "%s.branches[%d].steps" % (w, bi))
+                    if r:
+                        return r
         return None
 
     return walk(doc.get("steps"), "steps")
@@ -4371,6 +4994,16 @@ def step_path_by_value(doc, target):
             r = walk(s.get("default"), w + ".default")
             if r:
                 return r
+            body = s.get("body")
+            if isinstance(body, dict) and _strip_runtime_keys(body) == want:
+                return w + ".body"
+            for bi, b in enumerate(s.get("branches") or []):
+                if isinstance(b, dict):
+                    if _strip_runtime_keys(b) == want:
+                        return "%s.branches[%d]" % (w, bi)
+                    r = walk(b.get("steps"), "%s.branches[%d].steps" % (w, bi))
+                    if r:
+                        return r
         return None
 
     return walk(doc.get("steps"), "steps")
@@ -4404,6 +5037,15 @@ def annotate_step_paths(doc):
             for key in ("follow", "then", "else", "steps", "pre_steps"):
                 if isinstance(s.get(key), list):
                     _tag(s.get(key), p + "." + key)
+            body = s.get("body")
+            if isinstance(body, dict):
+                body["_src_path"] = p + ".body"
+            for bi, b in enumerate(s.get("branches") or []):
+                if isinstance(b, dict):
+                    bp = "%s.branches[%d]" % (p, bi)
+                    b["_src_path"] = bp
+                    if isinstance(b.get("steps"), list):
+                        _tag(b["steps"], bp + ".steps")
             for ci, case in enumerate(s.get("cases") or []):
                 if isinstance(case, dict):
                     _tag(case.get("steps"), "%s.cases[%d].steps" % (p, ci))

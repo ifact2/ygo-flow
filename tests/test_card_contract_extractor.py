@@ -38,6 +38,7 @@ SENTINEL = 990102      # effect monster: ignition + trigger + cloned trigger
 DUMMY = 990103         # normal monster without a Lua script
 SUBSELECT = 990104     # spell using SelectSameCount / SelectSubGroup
 EXTRA = 990105         # extra-deck filler used by deck selection tests
+EFFECTS = 990106       # SetDescription ordinals: unique, conflict and unmapped
 
 CARDS = [
     (ARCHIVE, "Fixture Archive", "Synthetic text: send one set card from the hand to the graveyard; add one set card from the deck, then optionally draw.", 0x10002, 0, 0, 0, 0, 0, 0xA1),
@@ -45,6 +46,7 @@ CARDS = [
     (DUMMY, "Fixture Dummy", "Synthetic text: a normal monster used to test the missing-script path.", 0x11, 1000, 1000, 3, 1, 1, 0),
     (SUBSELECT, "Fixture Subselect", "Synthetic text: same-count and subgroup selection helpers.", 0x10002, 0, 0, 0, 0, 0, 0xA3),
     (EXTRA, "Fixture Extra", "Synthetic text: extra deck filler.", 0x400040, 2500, 2000, 8, 1, 1, 0),
+    (EFFECTS, "Fixture Effects", "Synthetic text: numbered effects with one conflict and one unmapped.", 0x21, 1500, 1000, 4, 1, 1, 0xA4),
 ]
 
 ARCHIVE_LUA = """-- Synthetic fixture for extractor tests. Not a real card.
@@ -161,7 +163,47 @@ function s.operation(e,tp,eg,ep,ev,re,r,rp)
 end
 """
 
-SCRIPTS = {ARCHIVE: ARCHIVE_LUA, SENTINEL: SENTINEL_LUA, SUBSELECT: SUBSELECT_LUA}
+EFFECTS_LUA = """-- Synthetic fixture for extractor tests. Not a real card.
+local s,id=GetID()
+function s.initial_effect(c)
+	local e1=Effect.CreateEffect(c)
+	e1:SetDescription(aux.Stringid(id,0))
+	e1:SetType(EFFECT_TYPE_IGNITION)
+	e1:SetRange(LOCATION_MZONE)
+	e1:SetOperation(s.op)
+	c:RegisterEffect(e1)
+	local e2=Effect.CreateEffect(c)
+	e2:SetDescription(aux.Stringid(id,1))
+	e2:SetType(EFFECT_TYPE_TRIGGER_O+EFFECT_TYPE_SINGLE)
+	e2:SetCode(EVENT_SPSUMMON_SUCCESS)
+	e2:SetRange(LOCATION_MZONE)
+	e2:SetOperation(s.op)
+	c:RegisterEffect(e2)
+	local e3=Effect.CreateEffect(c)
+	e3:SetDescription(aux.Stringid(id,1))
+	e3:SetType(EFFECT_TYPE_QUICK_O)
+	e3:SetCode(EVENT_FREE_CHAIN)
+	e3:SetRange(LOCATION_MZONE)
+	e3:SetOperation(s.op)
+	c:RegisterEffect(e3)
+	local e4=Effect.CreateEffect(c)
+	e4:SetDescription(aux.Stringid(id,2))
+	e4:SetType(EFFECT_TYPE_IGNITION)
+	e4:SetRange(LOCATION_MZONE)
+	e4:SetOperation(s.op)
+	c:RegisterEffect(e4)
+	local e5=Effect.CreateEffect(c)
+	e5:SetDescription(aux.Stringid(id,K))
+	e5:SetType(EFFECT_TYPE_IGNITION)
+	e5:SetRange(LOCATION_MZONE)
+	e5:SetOperation(s.op)
+	c:RegisterEffect(e5)
+end
+function s.op(e,tp,eg,ep,ev,re,r,rp)
+end
+"""
+
+SCRIPTS = {ARCHIVE: ARCHIVE_LUA, SENTINEL: SENTINEL_LUA, SUBSELECT: SUBSELECT_LUA, EFFECTS: EFFECTS_LUA}
 
 
 def build_cdb(path, cards=None):
@@ -351,6 +393,102 @@ class ExtractCardTests(ExtractorTestBase):
         self.assertEqual(src["cdb_sha256"], cdb_want)
 
 
+class EffectOrdinalAndBranchHelperTests(ExtractorTestBase):
+    def test_resolve_set_description_only_reads_stringid_or_literal(self):
+        r = self.mod.resolve_set_description("aux.Stringid(990106,1)", 990106)
+        self.assertEqual(r, (990106 * 16 + 1, 1, "resolved", "stringid"))
+        r = self.mod.resolve_set_description("aux.Stringid(id, 2)", 990106, {"id": 990106})
+        self.assertEqual(r, (990106 * 16 + 2, 2, "resolved", "stringid"))
+        self.assertEqual(self.mod.resolve_set_description("aux.Stringid(990106, K)", 990106)[2],
+                         "unresolved")
+        self.assertEqual(self.mod.resolve_set_description("", 990106), (None, None, "missing", None))
+        self.assertEqual(self.mod.resolve_set_description("990106*16+3", 990106),
+                         (990106 * 16 + 3, None, "resolved", "literal"))
+
+    def test_effect_numbers_ordinal_conflict_and_unmapped(self):
+        self.run_main("--card", str(EFFECTS))
+        doc = self.contract(EFFECTS)
+        en = doc["effect_numbers"]
+        self.assertEqual(en["schema"], "ygo-card-effect-numbers/1")
+        self.assertEqual(sorted(en["numbers"]), ["1", "3"])
+        self.assertEqual(en["numbers"]["1"]["desc"], EFFECTS * 16)
+        self.assertEqual(en["numbers"]["1"]["mode"], "ignition")
+        self.assertEqual(en["numbers"]["1"]["desc_offset"], 0)
+        self.assertEqual(en["numbers"]["3"]["desc"], EFFECTS * 16 + 2)
+        self.assertEqual(en["numbers"]["3"]["mode"], "ignition")
+        self.assertEqual(len(en["conflicts"]), 1)
+        c = en["conflicts"][0]
+        self.assertEqual(c["number"], 2)
+        self.assertEqual(c["effects"], ["e2", "e3"])
+        self.assertEqual(c["reason"], "multiple_effects_share_description_offset")
+        self.assertTrue(any(u.get("lua_effect") == "e5" for u in en["unmapped"]))
+        # the per-timing description block records the same raw expression
+        e1 = [t for t in doc["timings"] if t["effect"] == "e1"][0]
+        self.assertEqual(e1["description"]["offset"], 0)
+        self.assertEqual(e1["description"]["kind"], "stringid")
+
+    def test_condition_summary_and_branch_paths(self):
+        c = self.mod._condition_summary("#tg2>0")
+        self.assertEqual(c["quality"], "static")
+        self.assertIn("非空", c["text"])
+        c2 = self.mod._condition_summary("tg3 and #tg3>0")
+        self.assertIn("存在且非空", c2["text"])
+        self.assertEqual(self.mod._condition_summary("sc")["quality"], "dynamic")
+        body = ("function x.activate(e,tp,eg,ep,ev,re,r,rp)\n"
+                "  local a=1\n"
+                "  if a>0 then\n"
+                "    for i=1,3 do\n"
+                "      if i==2 then\n"
+                "        foo()\n"
+                "      elseif i==3 then\n"
+                "        bar()\n"
+                "      end\n"
+                "    end\n"
+                "  elseif a==0 then\n"
+                "    baz()\n"
+                "  else\n"
+                "    qux()\n"
+                "  end\n"
+                "end\n")
+        segs = self.mod.if_branch_segments(body)
+        labels = {s["label"] for s in segs}
+        self.assertTrue({"if#1", "elseif#2", "else#3"} <= labels)
+        p1 = self.mod.branch_path_at(segs, body.index("foo()"))
+        self.assertEqual([x["label"] for x in p1], ["if#1", "if#1"])
+        p2 = self.mod.branch_path_at(segs, body.index("baz()"))
+        self.assertEqual([x["label"] for x in p2], ["elseif#2"])
+        p3 = self.mod.branch_path_at(segs, body.index("qux()"))
+        self.assertEqual([x["label"] for x in p3], ["else#3"])
+
+    def test_zone_may_need_place(self):
+        self.assertTrue(self.mod._zone_may_need_place("")[0])
+        may, kind = self.mod._zone_may_need_place("0x60")
+        self.assertTrue(may)
+        self.assertEqual(kind, "emz")
+        self.assertTrue(self.mod._zone_may_need_place("LOCATION_MZONE")[0])
+        self.assertFalse(self.mod._zone_may_need_place("LOCATION_SZONE")[0])
+        self.assertFalse(self.mod._zone_may_need_place("0x8")[0])
+        self.assertTrue(self.mod._zone_may_need_place("zone2")[0])
+
+    def test_spsummon_metadata_annotation_is_additive(self):
+        timings = [{"effect": "e1"}, {"effect": "e2"}]
+        prompts = [
+            {"prompt": "select_card", "effect": "e1", "hint": "HINTMSG_SPSUMMON"},
+            {"prompt": "select_place", "effect": "e1", "implicit": True},
+            {"prompt": "select_card", "effect": "e2", "hint": "HINTMSG_TOGRAVE"},
+        ]
+        meta = self.mod.annotate_spsummon_metadata(timings, prompts)
+        self.assertEqual(meta, {"target_prompts": 1, "place_prompts": 1, "effects": 1})
+        self.assertTrue(prompts[0].get("special_summon_target"))
+        self.assertTrue(prompts[1].get("special_summon_place"))
+        self.assertNotIn("special_summon_target", prompts[2])
+        self.assertEqual(timings[0]["spsummon"],
+                         {"target_prompts": 1, "place_prompts": 1,
+                          "target_prompt_names": ["select_card"],
+                          "place_prompt_names": ["select_place"]})
+        self.assertNotIn("spsummon", timings[1])
+
+
 class SelectionOutputTests(ExtractorTestBase):
     def test_index_merges_cards_and_is_deterministic(self):
         stdout, _ = self.run_main("--card", str(ARCHIVE), "--card", str(SUBSELECT), "--card", str(DUMMY))
@@ -385,11 +523,11 @@ class SelectionOutputTests(ExtractorTestBase):
 
     def test_all_builds_every_scripted_card(self):
         stdout, _ = self.run_main("--all", out=os.path.join(self.tmp, "out_all"))
-        self.assertIn("built 3 contracts", stdout)
+        self.assertIn("built 4 contracts", stdout)
         out = os.path.join(self.tmp, "out_all")
         with io.open(os.path.join(out, "index.json"), encoding="utf-8") as fh:
             ids = [c["id"] for c in json.load(fh)["cards"]]
-        self.assertEqual(ids, [ARCHIVE, SENTINEL, SUBSELECT])
+        self.assertEqual(ids, sorted([ARCHIVE, SENTINEL, SUBSELECT, EFFECTS]))
 
     def test_deck_selection_reads_main_and_extra_only(self):
         decks = os.path.join(self.tmp, "decks")

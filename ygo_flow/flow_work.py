@@ -201,7 +201,7 @@ def _parse_doc_text(text, flow_id=None, resume=None, entry=None):
             text, flow_id=flow_id, resume=resume, entry=entry)
         doc = prepared.get("doc")
         # 2027-01-01 phase End / end: the compiler expands a bare end into
-        # [phase End, end]; files loaded for submission/execution (manager
+        # [phase End, end]; files loaded for submission/execution (integrating host
         # flow_file, flow_tool install, exp_script install) must see the same
         # canonical steps before validate_flow / derive_entry_choice run.
         if isinstance(doc, dict):

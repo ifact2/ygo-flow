@@ -274,10 +274,11 @@ class FlowSyncTests(unittest.TestCase):
         r_other = flow_engine.try_execute(st_other, "select_effect_yn",
                                           {"card": {"id": 99999999, "name": "other"}},
                                           offers, obs)
-        # 2027-01-01 unconditional mechanic defaults: the chain step does not
-        # answer another card's window; the prompt gets the mechanic yes answer.
+        # 2027-01-02 plan-driven yn: an active flow that does not declare this
+        # optional trigger answers "no" (plan_effect_no), not the mechanic yes
+        # of a free decision window.
         self.assertEqual(r_other.get("kind"), "auto")
-        self.assertEqual(r_other.get("auto"), "mechanic_yes")
+        self.assertEqual(r_other.get("auto"), "plan_effect_no")
         self.assertEqual(st_other["steps_executed"], 0)
         st_yesno = state()
         r_yesno = flow_engine.try_execute(st_yesno, "select_yesno", {"desc": 1}, offers, obs)

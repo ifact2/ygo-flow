@@ -113,7 +113,8 @@ class FlowValidationTests(FlowTestBase):
         from ygo_flow import flow_compile, flow_text
         root = os.path.join(os.path.dirname(HERE), "examples", "flows")
         names = sorted(n for n in os.listdir(root) if n.endswith(".flow"))
-        self.assertEqual(len(names), 5)
+        self.assertEqual(len(names), 6)
+        self.assertIn("06-subflow-try.flow", names)
         for name in names:
             with open(os.path.join(root, name), "r", encoding="utf-8") as f:
                 text = f.read()

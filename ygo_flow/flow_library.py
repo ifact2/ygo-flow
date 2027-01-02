@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 YgoPlayer contributors
-"""Long-term flow library operations (revisions/<rev>/decks/<Deck>/flows).
+"""Long-term flow library operations (<revision_root>/decks/<Deck>/flows).
 
 The persistent library is the ygo-flow-library/1 index + flows/<id>.json files
-that knowledge_runtime loads as flow candidates.  This module is the shared
+that the host knowledge loader reads as flow candidates.  This module is the shared
 storage layer for the review lifecycle:
 
     list_flows(revision_root, deck)          -> entries
@@ -11,7 +11,7 @@ storage layer for the review lifecycle:
     save_flow(...)                           -> entry (same id = replace/update)
     delete_flow(revision_root, deck, flow_id)-> {"ok", "deleted", ...}
 
-revision_root may be the p6 staging directory (promote.Staging.path) or a
+revision_root is a host-provided directory (for a staging or committed revision), or a
 committed revision directory.  Writes are atomic (tmp + os.replace).
 
 Axis-based experience hook: every entry can carry an optional "axis" (the
@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 SCHEMA = "ygo-flow-library/1"
 ALLOWED_SOURCES = ("builtin", "p5_archive", "review", "review_work")
 FLOW_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,59}$")
-# Same axis-id shape as p6.schemas.ARCH_ID_RE (entry.axis is validated there).
+# Axis-id shape shared with the host schema (entry.axis is validated there).
 AXIS_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{1,63}$")
 CN_TZ = timezone(timedelta(hours=8))
 
@@ -64,7 +64,7 @@ def flow_file_path(revision_root, deck, flow_id):
 
     The library index lives at decks/<Deck>/flows/index.json and each entry's
     ``file`` is relative to the deck dir (e.g. ``flows/<id>.json``); this is the
-    layout knowledge_runtime.flow_candidates and p6.schemas expect.
+    layout the host knowledge loader and schemas expect.
     """
     if not isinstance(flow_id, str) or not FLOW_ID_RE.match(flow_id):
         raise FlowLibraryError("invalid_flow_id")
@@ -291,6 +291,13 @@ def save_flow(revision_root, deck, flow_doc, source="review_work", origin=None,
         entry.pop("meta_kind", None)
         entry.pop("meta_cards", None)
         entry.pop("meta_schema", None)
+    # 2027-01-02 sub-flow RFC §4.1: def-bearing assets cache their def names in
+    # the index (the doc stays authoritative; sha covers defs).
+    _defs = flow_doc.get("defs") if isinstance(flow_doc.get("defs"), dict) else None
+    if _defs:
+        entry["def_names"] = sorted(str(k) for k in _defs.keys())[:64]
+    else:
+        entry.pop("def_names", None)
     # A replace/promote is a new active version: clear any old deprecated block.
     entry.pop("deprecated", None)
     ax = axis if axis is not None else (old or {}).get("axis")

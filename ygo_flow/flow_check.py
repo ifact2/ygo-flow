@@ -88,6 +88,13 @@ def _index_steps(steps, prefix, out):
             _index_steps(step.get("pre_steps"), path + ".pre_steps", out)
         elif op == "end" and isinstance(step.get("pre_steps"), list):
             _index_steps(step.get("pre_steps"), path + ".pre_steps", out)
+        elif op == "try":
+            # 2027-01-02 control-flow RFC §2: index the inline/expanded steps.
+            _index_steps(step.get("steps"), path + ".steps", out)
+        elif op == "any":
+            for bi, b in enumerate(step.get("branches") or []):
+                if isinstance(b, dict) and isinstance(b.get("steps"), list):
+                    _index_steps(b["steps"], "%s.branches[%d].steps" % (path, bi), out)
         elif op in flow_engine.PRIMITIVE_OPS:
             out[path] = len(out) + 1
 
@@ -354,6 +361,30 @@ class _Check(object):
                         "code": e.get("code"),
                         "message": "[end 转入前条件性步骤] " + str(e.get("message") or "")})
                 st["phase"] = "end"
+                continue
+            if op in ("try", "any"):
+                # 2027-01-02 control-flow RFC §2: engine-probed optional /
+                # exclusive branches.  Walk every candidate for early feedback
+                # but downgrade hard errors to warnings: only the selected
+                # branch executes and feasibility is the real-engine probe's
+                # verdict (same conservative pattern as scope/phase).
+                self.warn_once("control_flow_conditional",
+                               "try/any 是引擎探针仲裁的可选/备选分支：静态检查按条件分支保守处理")
+                before = len(self.errors)
+                if op == "try":
+                    self._walk(step.get("steps"), path + ".steps", dict(st), strict, depth + 1)
+                else:
+                    for bi, b in enumerate(step.get("branches") or []):
+                        if isinstance(b, dict) and isinstance(b.get("steps"), list):
+                            self._walk(b["steps"], "%s.branches[%d].steps" % (path, bi),
+                                       dict(st), strict, depth + 1)
+                new_errs = self.errors[before:]
+                del self.errors[before:]
+                for e in new_errs:
+                    self.warnings.append({
+                        "step": e.get("step"), "path": e.get("path"),
+                        "code": e.get("code"),
+                        "message": "[try/any 条件性分支] " + str(e.get("message") or "")})
                 continue
             if op not in flow_engine.PRIMITIVE_OPS:
                 continue

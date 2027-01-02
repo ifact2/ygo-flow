@@ -6,11 +6,11 @@ Two storage tiers:
   * per-duel sandbox: data/flow_work/<sid>/   (flow_work; persists across turns)
   * long-term library: <revision_root>/decks/<Deck>/flows/ (flow_library)
 
-Review can list the current duel's and historical sandboxes, read a file, get
+A host review flow can list the current duel's and historical sandboxes, read a file, get
 line-numbered compile errors, polish the JSON, promote it to the long-term
 library (optionally tagging the axis-based experience id), and update/delete
 saved library flows.  This module is a pure facade: no LLM calls and no game
-state access.  The p6 review worker uses flow_work.list_all/read_session_file
+state access.  An optional host review worker uses flow_work.list_all/read_session_file
 directly or calls inventory()/compile_work_file() here.
 """
 import os

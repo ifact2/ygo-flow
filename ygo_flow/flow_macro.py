@@ -659,7 +659,7 @@ def _load_contract(cid):
     try:
         from . import card_contracts as _cc
         return _cc.load_contract(int(cid))
-    except Exception:
+    except (TypeError, ValueError):
         return None
 
 
@@ -860,8 +860,19 @@ def _semantic_signature(dr):
         if str(e.get('prompt') or '') == 'select_place':
             continue
         ch = e.get('choice')
-        sig.append((str(e.get('prompt') or ''),
-                    tuple(str(x) for x in (ch or []))))
+        _p = str(e.get('prompt') or '')
+        _ch = tuple(str(x) for x in (ch or []))
+        # 2027-01-02 plan-driven yn: an explicit select_chain pass (choice no)
+        # is semantically identical to the mechanical pass at that window and
+        # does not change game state.  With active-flow yn windows now answered
+        # by an explicit plan no, the effect_no and chain_pass macro decline
+        # variants both pass but one carries an extra explicit chain pass ->
+        # ignore pure chain passes in the semantic signature (actual chain
+
+        # activations still differ).
+        if _p == 'select_chain' and _ch == ('no',):
+            continue
+        sig.append((_p, _ch))
     return tuple(sig)
 
 

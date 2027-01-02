@@ -2,10 +2,12 @@
 # Copyright (c) 2026 YgoPlayer contributors
 """Runtime mechanism config loader (thresholds / card-name matches / card facts).
 
-This module is NOT an experience store: strategy knowledge lives in the p6
-revision ``experience.json`` (axes + premise).  This file only reads
-``knowledge/playbook/guards.json``: filters and numeric card facts used by
-pilot/lethal/policy so the controller code stays generic.
+This module is NOT an experience store: it only reads a BYO
+``knowledge/playbook/guards.json`` (filters and numeric card facts) so that
+the response-policy engine stays generic.  Point it at your own data with
+``YGO_FLOW_PLAYBOOK_FILE`` (a guards.json path) or
+``YGO_FLOW_KNOWLEDGE_DIR`` (a root containing playbook/guards.json).
+Missing data is not an error: ``load()`` returns ``{}``.
 """
 import json
 import os
@@ -17,19 +19,15 @@ _CACHE = {"key": None, "doc": None}
 
 def _candidate_files():
     out = []
-    env_file = os.environ.get("YGO_PLAYBOOK_FILE")
+    env_file = os.environ.get("YGO_FLOW_PLAYBOOK_FILE")
     if env_file:
         out.append(env_file)
     roots = []
-    env_dir = os.environ.get("YGO_KNOWLEDGE_DIR")
+    env_dir = os.environ.get("YGO_FLOW_KNOWLEDGE_DIR")
     if env_dir:
         roots.append(env_dir)
-    here = os.path.dirname(os.path.abspath(__file__))
-    # optional knowledge mirror inside the build context
-    roots.append(os.path.normpath(os.path.join(here, "..", "knowledge")))
-    # repo-level knowledge tree (canonical)
-    roots.append(os.path.normpath(os.path.join(here, "..", "..", "knowledge")))
-    roots.append("/app/knowledge")
+    # BYO knowledge root: <root>/playbook/guards.json under the current directory
+    roots.append(os.path.normpath(os.path.join(os.getcwd(), "knowledge")))
     for root in roots:
         out.append(os.path.join(root, "playbook", "guards.json"))
     return out
@@ -95,7 +93,7 @@ def name_matches(name, patterns):
 
 
 def is_wall_monster(card):
-    """Config-driven wall predicate (时械神 / ATK >= threshold)."""
+    """Config-driven wall predicate (configured name patterns / ATK >= threshold)."""
     if not isinstance(card, dict):
         return False
     cfg = guard("walls")
@@ -106,35 +104,3 @@ def is_wall_monster(card):
         return int(card.get("atk")) >= int(cfg.get("atk_gte", 3000))
     except (TypeError, ValueError):
         return False
-
-
-def gift_lp_table():
-    """[(name_contains, lp_gain), ...] for cards that give the opponent LP."""
-    out = []
-    for item in card_facts("gift_lp") or []:
-        if not isinstance(item, dict):
-            continue
-        pats = item.get("name_contains")
-        if isinstance(pats, str):
-            pats = [pats]
-        try:
-            gain = int(item.get("lp_gain") or 0)
-        except (TypeError, ValueError):
-            gain = 0
-        for p in pats or []:
-            if p:
-                out.append((str(p), gain))
-    return out
-
-
-def trigger_matches(guard_name, label):
-    cfg = guard(guard_name)
-    return _contains(label, cfg.get("trigger_name_contains") or [])
-
-
-def hopt_flags():
-    """Optional per-card HOPT state flags recorded by the controller."""
-    doc = load()
-    g = doc.get("guards") if isinstance(doc, dict) else None
-    v = g.get("hopt_flags") if isinstance(g, dict) else None
-    return v if isinstance(v, list) else []

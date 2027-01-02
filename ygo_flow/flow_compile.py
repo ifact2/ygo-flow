@@ -22,10 +22,11 @@ from . import flow_text
 from . import flow_work
 from . import core_dryrun
 from . import flow_macro
+from . import flow_subflow
 
 
 def flow_doc_sha256(doc):
-    """Same canonical hash convention as p6.promote.validate_flow_candidate."""
+    """Same canonical hash convention as the host flow-store validator."""
     return hashlib.sha256(json.dumps(doc, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -154,7 +155,7 @@ def _skeleton_key(entry):
     return (op, json.dumps(ident, ensure_ascii=False, sort_keys=True))
 
 
-def _skeleton_display(entries):
+def _skeleton_display(entries, card_db=None):
     if not entries:
         return "（空）"
     parts = []
@@ -167,8 +168,17 @@ def _skeleton_display(entries):
             parts.append(s)
             continue
         nm = e.get("card")
+        cid = e.get("card_id")
+        # 2027-01-02 name-aware display: resolve the card name from its id so a
+        # skeleton reads "activate 闪刀起动-连刀(9726840)" not a bare "activate 9726840".
+        if card_db is not None and nm in (None, "") and cid not in (None, ""):
+            nm = _card_name_by_id(card_db, cid) or None
+        if card_db is not None and nm not in (None, "") and cid not in (None, ""):
+            s += " %s(%s)" % (nm, cid)
+            parts.append(s)
+            continue
         if nm is None:
-            nm = e.get("card_id")
+            nm = cid
         if nm is None:
             names = e.get("name_contains")
             if isinstance(names, (list, tuple)):
@@ -451,14 +461,14 @@ def _compare_header_stack(actions, stack, card_db=None):
 
 
 def _entry_skeleton_error(code, level, skeleton, deep, message, observed=None,
-                          evidence=None, reason=""):
+                          evidence=None, reason="", card_db=None):
     err = {"code": code, "message": message, "reason": reason or message,
            "level": int(level), "path": deep.get("path"),
-           "expected": _skeleton_display([deep]),
+           "expected": _skeleton_display([deep], card_db),
            "observed": observed if observed is not None else "",
            "evidence": list(evidence or []),
            "skeleton": skeleton,
-           "skeleton_display": _skeleton_display(skeleton)}
+           "skeleton_display": _skeleton_display(skeleton, card_db)}
     if deep.get("line"):
         err["line"] = int(deep.get("line"))
     if deep.get("column"):
@@ -489,7 +499,7 @@ def entry_skeleton_check(skeleton, ctx, card_db=None):
     phase_missing = []
     evidence = []
     checked = 0
-    display = _skeleton_display(sk)
+    display = _skeleton_display(sk, card_db)
     for i, e in enumerate(sk):
         if str(e.get("op") or "") != "phase":
             continue
@@ -533,11 +543,11 @@ def entry_skeleton_check(skeleton, ctx, card_db=None):
             msg = ("entry_skeleton_mismatch[%d]: \u9aa8\u67b6 phase \u5934 %s \u4e0e\u5f53\u524d\u9636\u6bb5\u8868\u9762\u4e0d\u7b26\uff1a"
                    "obs.phase=%s\uff08\u903b\u8f91 %s\uff09turn_player=%s\uff1b\u5f53\u524d prompt=%s\u3002"
                    "\u8bf7\u628a entry \u6362\u5230\u5f53\u524d\u786e\u5b9e\u5728\u98de\u7684\u52a8\u4f5c/\u9636\u6bb5\u5185\u90e8\uff08\u6216\u5220\u6389 resume \u91cd\u65b0\u89c4\u5212\uff09"
-                   % (i, _skeleton_display([e]), raw_phase, got, tp, prompt))
+                   % (i, _skeleton_display([e], card_db), raw_phase, got, tp, prompt))
             return {"errors": [_entry_skeleton_error("entry_skeleton_mismatch", i, sk, e,
                                                     msg, observed="phase mismatch",
                                                     evidence=evidence,
-                                                    reason="phase surface mismatch")],
+                                                    reason="phase surface mismatch", card_db=card_db)],
                     "verified": False, "evidence": evidence,
                     "checked_levels": checked, "outer_unchecked": False,
                     "skeleton": sk, "skeleton_display": display}
@@ -555,7 +565,7 @@ def entry_skeleton_check(skeleton, ctx, card_db=None):
             return {"errors": [_entry_skeleton_error("entry_skeleton_unverified", deep_i,
                                                     sk, deep, msg, observed="none",
                                                     evidence=[],
-                                                    reason="phase surface unknown")],
+                                                    reason="phase surface unknown", card_db=card_db)],
                     "verified": False, "evidence": evidence,
                     "checked_levels": checked, "outer_unchecked": False,
                     "skeleton": sk, "skeleton_display": display}
@@ -607,14 +617,54 @@ def entry_skeleton_check(skeleton, ctx, card_db=None):
                 item["op"] = "activate"
             live.append(item)
             receipt_live.append(item)
-    matched_src = []
-    for item in live:
+    # 2027-01-02: receipts are HISTORICAL executed actions, not proof of being
+    # in-flight.  Positive live evidence (open_actions / resolution_cut tail /
+    # obs.chain / params.card) outranks receipts: a skeleton that matches only a
+    # settled receipt while live evidence contradicts it is a mismatch (sky-03
+    # latent false-pass: writing 交闪63166095 while 连刀9726840 is in flight).
+    # Receipts remain a fallback ONLY when no positive live evidence exists
+    # (post-completion continuation).
+    primary_live = list(open_live) + list(tail_live) + list(chain_live) + ([pc] if pc else [])
+    matched_primary = []
+    for item in primary_live:
         if _skeleton_live_match(deep, item, card_db):
             src = str(item.get("source") or "live")
-            if src not in matched_src:
-                matched_src.append(src)
-    if matched_src:
-        for src in matched_src:
+            if src not in matched_primary:
+                matched_primary.append(src)
+    matched_receipts = []
+    for item in receipt_live:
+        if _skeleton_live_match(deep, item, card_db):
+            src = str(item.get("source") or "receipts")
+            if src not in matched_receipts:
+                matched_receipts.append(src)
+    if matched_primary:
+        for src in matched_primary:
+            if src not in evidence:
+                evidence.append(src)
+        checked += 1
+    elif primary_live:
+        obs_bits = []
+        for item in primary_live[:6]:
+            obs_bits.append("%s:%s" % (item.get("source") or "live",
+                                       _skeleton_display([item], card_db)))
+        observed = "; ".join(obs_bits)
+        hist = ""
+        if matched_receipts:
+            hist = (" 骨架仅匹配历史已结算回执（%s）；历史动作不能证明当前在飞。"
+                    % ", ".join(matched_receipts))
+        msg = ("entry_skeleton_mismatch[%d]: 骨架最内层 %s 与当前行动不符：当前在飞证据=%s；"
+               "当前 prompt=%s。%s请把 entry 换到当前确实在飞的动作内部（或删掉 resume 重新规划）"
+               % (deep_i, _skeleton_display([deep], card_db), observed, prompt, hist))
+        return {"errors": [_entry_skeleton_error("entry_skeleton_mismatch", deep_i,
+                                                sk, deep, msg, observed=observed,
+                                                evidence=[],
+                                                reason="live action contradicts innermost skeleton header",
+                                                card_db=card_db)],
+                "verified": False, "evidence": evidence,
+                "checked_levels": checked, "outer_unchecked": False,
+                "skeleton": sk, "skeleton_display": display}
+    elif matched_receipts:
+        for src in matched_receipts:
             if src not in evidence:
                 evidence.append(src)
         checked += 1
@@ -622,17 +672,17 @@ def entry_skeleton_check(skeleton, ctx, card_db=None):
         if live:
             obs_bits = []
             for item in live[:6]:
-                obs_bits.append("%s:%s %s" % (
-                    item.get("source") or "live", item.get("op") or "?",
-                    item.get("card") or item.get("card_id") or "?"))
+                obs_bits.append("%s:%s" % (item.get("source") or "live",
+                                           _skeleton_display([item], card_db)))
             observed = "; ".join(obs_bits)
-            msg = ("entry_skeleton_mismatch[%d]: \u9aa8\u67b6\u6700\u5185\u5c42 %s \u4e0e\u5f53\u524d\u884c\u52a8\u4e0d\u7b26\uff1a\u5f53\u524d\u5728\u98de\u884c\u52a8\u8bc1\u636e=%s\uff1b"
-                   "\u5f53\u524d prompt=%s\u3002\u8bf7\u628a entry \u6362\u5230\u5f53\u524d\u786e\u5b9e\u5728\u98de\u7684\u52a8\u4f5c\u5185\u90e8\uff08\u6216\u5220\u6389 resume \u91cd\u65b0\u89c4\u5212\uff09"
-                   % (deep_i, _skeleton_display([deep]), observed, prompt))
+            msg = ("entry_skeleton_mismatch[%d]: 骨架最内层 %s 与当前行动不符：无正向在飞证据，仅历史回执=%s；"
+                   "当前 prompt=%s。请把 entry 换到当前确实在飞的动作内部（或删掉 resume 重新规划）"
+                   % (deep_i, _skeleton_display([deep], card_db), observed, prompt))
             return {"errors": [_entry_skeleton_error("entry_skeleton_mismatch", deep_i,
                                                     sk, deep, msg, observed=observed,
                                                     evidence=[],
-                                                    reason="live action contradicts innermost skeleton header")],
+                                                    reason="live action contradicts innermost skeleton header",
+                                                    card_db=card_db)],
                     "verified": False, "evidence": evidence,
                     "checked_levels": checked, "outer_unchecked": False,
                     "skeleton": sk, "skeleton_display": display}
@@ -640,14 +690,15 @@ def entry_skeleton_check(skeleton, ctx, card_db=None):
                     " (obs.phase=%s turn_player=%s)" % (
                         obs.get("phase") if isinstance(obs, dict) else None,
                         obs.get("turn_player") if isinstance(obs, dict) else None))
-        msg = ("entry_skeleton_unverified[%d]: entry \u5728 %s \u7684 follow \u5185\uff08skeleton=%s\uff09\uff0c"
-               "\u4f46\u5f53\u524d\u6ca1\u6709\u4efb\u4f55\u8bc1\u636e\u8868\u660e\u8be5\u884c\u52a8\u5df2\u53d1\u52a8/\u5728\u7ed3\u7b97\u4e2d\uff08%s\uff09\u3002"
-               "\u82e5\u5b83\u4e0d\u662f\u5f53\u524d\u5728\u98de\u884c\u52a8\uff0c\u8bf7\u6539 entry \u6307\u5411\u5f53\u524d prompt \u5bf9\u5e94\u7684\u6b65\u9aa4\uff0c\u6216\u53bb\u6389 resume \u76f4\u63a5\u63d0\u4ea4\u5b8c\u6574\u8ba1\u5212"
-               % (deep_i, _skeleton_display([deep]), display, observed))
+        msg = ("entry_skeleton_unverified[%d]: entry 在 %s 的 follow 内（skeleton=%s），"
+               "但当前没有任何证据表明该行动已发动/在结算中（%s）。"
+               "若它不是当前在飞行动，请改 entry 指向当前 prompt 对应的步骤，或去掉 resume 直接提交完整计划"
+               % (deep_i, _skeleton_display([deep], card_db), display, observed))
         return {"errors": [_entry_skeleton_error("entry_skeleton_unverified", deep_i,
                                                 sk, deep, msg, observed="none",
                                                 evidence=[],
-                                                reason="no live evidence confirms innermost skeleton header")],
+                                                reason="no live evidence confirms innermost skeleton header",
+                                                card_db=card_db)],
                 "verified": False, "evidence": evidence,
                 "checked_levels": checked, "outer_unchecked": False,
                 "skeleton": sk, "skeleton_display": display}
@@ -692,13 +743,14 @@ def entry_skeleton_check(skeleton, ctx, card_db=None):
             sk_i = action_levels[lv]
             msg = ("entry_skeleton_mismatch[%d]: \u9aa8\u67b6\u5916\u5c42 %s \u4e0e\u5f53\u524d\u6808\u8bc1\u636e\uff08%s\uff09\u4e0d\u4e00\u81f4\uff1b"
                    "skeleton=%s\uff1b\u5f53\u524d prompt=%s\u3002\u8bf7\u628a entry \u6362\u5230\u5f53\u524d\u786e\u5b9e\u5728\u98de\u7684\u52a8\u4f5c\u5185\u90e8"
-                   "\uff08\u6216\u5220\u6389 resume \u91cd\u65b0\u89c4\u5212\uff09" % (sk_i, _skeleton_display([actions[lv]]),
+                   "\uff08\u6216\u5220\u6389 resume \u91cd\u65b0\u89c4\u5212\uff09" % (sk_i, _skeleton_display([actions[lv]], card_db),
                                                     src, display, prompt))
             return {"errors": [_entry_skeleton_error("entry_skeleton_mismatch", sk_i,
                                                     sk, actions[lv], msg,
                                                     observed=src,
                                                     evidence=evidence,
-                                                    reason="outer scope chain contradicts current stack evidence")],
+                                                    reason="outer scope chain contradicts current stack evidence",
+                                                    card_db=card_db)],
                     "verified": False, "evidence": evidence,
                     "checked_levels": checked, "outer_unchecked": False,
                     "skeleton": sk, "skeleton_display": display}
@@ -805,7 +857,9 @@ def resume_skeleton_errors(expect, text):
 def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
                       path=None, validate=True, allow_short=False,
                       opponent_response=False, resume=None, entry=None,
-                      macro_resolver=None, legacy_gate=None, require_verified=False):
+                      macro_resolver=None, legacy_gate=None, require_verified=False,
+                      subflow_resolver=None, subflow_max_depth=None,
+                      subflow_max_steps=None):
     """Validate a ygo-flow/1 document written as JSON or ygo-flow-text/3.0.
 
     Text DSL is parsed to the same JSON doc and reported against its own
@@ -855,8 +909,42 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
             flow_engine.normalize_flow_meta_cards(doc.get("meta"), card_db)
         except Exception:
             pass
+    # 2027-01-02 sub-flow RFC §1.5: inline call references (reference, not
+    # copy) before macro expansion / validation.  The resolver (integrating host passes
+    # the session def registry + active library) resolves cross-file local:
+    # and lib: refs; same-file defs resolve without a resolver.  The source
+    # text and library assets are never modified.
+    if isinstance(doc, dict):
+        if isinstance(doc.get("defs"), dict) and doc.get("defs"):
+            out["defs"] = copy.deepcopy(doc.get("defs"))
+        try:
+            _has_calls = flow_subflow.has_calls(doc.get("steps"))
+        except Exception:
+            _has_calls = False
+        if _has_calls:
+            _sf = flow_subflow.expand_calls(
+                doc, resolver=subflow_resolver, line_map=line_map,
+                max_depth=(subflow_max_depth or flow_subflow.MAX_DEPTH_DEFAULT),
+                max_steps=(subflow_max_steps or flow_subflow.MAX_STEPS_DEFAULT))
+            if not _sf.get("ok"):
+                _se = list(_sf.get("errors") or [])
+                try:
+                    if line_map is not None:
+                        _se = flow_text.attach_locations(_se, text, line_map)
+                    else:
+                        _se = flow_locate.annotate_errors(_se, text, doc=doc)
+                except Exception:
+                    pass
+                out["errors"] = _se[:40]
+                out["ok"] = False
+                return out
+            if _sf.get("expanded"):
+                doc = _sf.get("doc")
+                if isinstance(_sf.get("line_map"), dict):
+                    line_map = _sf.get("line_map")
+                out["subflow_expansion"] = {"calls": _sf.get("provenance") or []}
     # 2027-01-01 spsummon macro expansion (compile-time only).  The
-    # resolver (managers pass flow_macro.make_resolver) expands the macro into
+    # resolver (integrating hosts pass flow_macro.make_resolver) expands the macro into
     # canonical ops on the current snapshot (verified) or a static preview
     # (verified=false, not installable), and runs the legacy-flat gate for
     # authoring sources without macros.  Without a resolver a macro gets a
@@ -925,7 +1013,7 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
     # Dynamic resume entry additive metadata (also present when validation fails).
     if isinstance(resume_entry, dict):
         resume_entry["skeleton_display"] = (_skeleton_display(
-            resume_entry.get("skeleton") or []) or resume_entry.get("skeleton_display") or "")
+            resume_entry.get("skeleton") or [], card_db) or resume_entry.get("skeleton_display") or "")
         resume_entry["skeleton_depth"] = len(resume_entry.get("skeleton") or [])
         try:
             _td = copy.deepcopy(template_doc) if isinstance(template_doc, dict) else template_doc
@@ -970,7 +1058,7 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
     # 2027-01-01 scope syntax (user ruling): a continuation/replan at a
     # resolution prompt must keep the action skeleton.  Text sources are
     # enforced by the parser (text_scope_violation).  Canonical JSON stays
-    # loadable for stored assets (existing P6/library flows keep working),
+    # loadable for stored assets (existing library flows keep working),
     # but on the allow_short continuation path a plain JSON doc with bare
     # top-level settlement prompt steps is rejected: use a dynamic entry
     # (instantiated suffix).  Hand-written resume (text or JSON resume
@@ -1051,7 +1139,8 @@ def compile_flow_text(text, deck=None, card_db=None, deck_ids=None, obs=None,
 def compile_flow_file(root, path, deck=None, card_db=None, deck_ids=None, obs=None,
                       allow_short=False, opponent_response=False,
                       resume=None, entry=None, macro_resolver=None, legacy_gate=None,
-                      require_verified=False):
+                      require_verified=False, subflow_resolver=None,
+                      subflow_max_depth=None, subflow_max_steps=None):
     """Read a sandbox flow file and compile it (line-numbered errors)."""
     try:
         full, rel = flow_work.resolve_path(root, path)
@@ -1092,7 +1181,10 @@ def compile_flow_file(root, path, deck=None, card_db=None, deck_ids=None, obs=No
                             opponent_response=opponent_response,
                             resume=resume, entry=entry,
                             macro_resolver=macro_resolver, legacy_gate=_gate,
-                            require_verified=require_verified)
+                            require_verified=require_verified,
+                            subflow_resolver=subflow_resolver,
+                            subflow_max_depth=subflow_max_depth,
+                            subflow_max_steps=subflow_max_steps)
     # 2027-01-01: persist the engine-verified macro expansion next to the work
     # source so work loaders / install / library promotion consume the expanded
     # canonical doc (never the macro) for this exact source revision.
@@ -1121,6 +1213,11 @@ def enforce_short_plan_engine(comp, dr=None, text=None, doc=None):
     if not isinstance(comp, dict) or not comp.get("short_plan"):
         return comp
     if not comp.get("ok"):
+        return comp
+    # 2027-01-02 sub-flow RFC §1.1: a def-only container is a library template,
+    # not a short continuation submission.  Compile feedback stays green (defs
+    # register on success); executing it as a main flow is refused at install.
+    if comp.get("defs") and not comp.get("short_op"):
         return comp
     ok_engine = False
     if isinstance(dr, dict) and dr.get("available"):

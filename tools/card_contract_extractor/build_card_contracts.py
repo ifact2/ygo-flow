@@ -28,6 +28,7 @@ Usage:
   ... [--ygopro-dir DIR] [--out DIR] [--calibration FILE]
 """
 import argparse
+import ast
 import glob
 import hashlib
 import io
@@ -40,7 +41,7 @@ import sys
 SCHEMA = "ygo-card-contract/1"
 SCHEMA_VERSION = 1
 EXTRACTOR = "ygo-card-contract-extractor"
-EXTRACTOR_VERSION = "2027-01-01.1"
+EXTRACTOR_VERSION = "2027-01-01.3"
 
 DEFAULT_OUT_NAME = "card_contracts"
 DEFAULT_DECKS_DIR_NAME = "decks"
@@ -248,6 +249,310 @@ def line_of(fn, offset):
     return int(fn.get("start") or 1) + fn.get("body", "")[:max(0, offset)].count("\n")
 
 
+# --- Lua if/elseif/else branch tracking ------------------------------------
+
+def _collapse_ws(s):
+    return re.sub(r"\s+", " ", str(s or "")).strip()
+
+
+def _condition_summary(raw):
+    """Best-effort human-readable summary of a Lua branch condition.
+
+    Never guesses: anything that still contains engine calls / unknown
+    expressions is marked quality=dynamic and keeps the raw expression."""
+    s = _collapse_ws(raw)
+    if not s:
+        return {"text": "条件（脚本未给出表达式）", "quality": "unknown", "raw": ""}
+    t = s
+    repl = [
+        (r"Duel\.GetLocationCountFromEx\s*\([^()]*\)\s*>\s*0", "额外卡组有可用特召区域"),
+        (r"Duel\.GetLocationCountFromEx\s*\([^()]*\)\s*==\s*0", "额外卡组没有可用特召区域"),
+        (r"Duel\.GetLocationCount\s*\([^()]*\)\s*>\s*0", "有可用特召区域"),
+        (r"Duel\.GetLocationCount\s*\([^()]*\)\s*==\s*0", "无可用特召区域"),
+        (r"Duel\.IsExistingMatchingCard\s*\([^()]*\)", "存在符合条件的卡"),
+        (r"Duel\.IsExistingTarget\s*\([^()]*\)", "存在符合条件的对象"),
+        (r"Duel\.CheckReleaseGroup\s*\([^()]*\)", "有可解放的怪兽"),
+        (r"Duel\.IsPlayerCanSpecialSummonMonster\s*\([^()]*\)", "可以特殊召唤怪兽"),
+    ]
+    for pat, txt in repl:
+        t = re.sub(pat, txt, t)
+    t = re.sub(r"not\s+存在符合条件的卡", "不存在符合条件的卡", t)
+    t = re.sub(r"not\s+存在符合条件的对象", "不存在符合条件的对象", t)
+    t = re.sub(r"not\s+有可解放的怪兽", "没有可解放的怪兽", t)
+    # x and #x>0 / x and y and #y>0 must be handled before the generic #x rule
+    t = re.sub(r"(\w+)\s+and\s+#\1\s*>\s*0", lambda m: "%s 存在且非空" % m.group(1), t)
+    t = re.sub(r"(\w+)\s+and\s+(\w+)\s+and\s+#\2\s*>\s*0", lambda m: "%s 且 %s 存在且非空" % (m.group(1), m.group(2)), t)
+    t = re.sub(r"#(\w+)\s*>\s*0", lambda m: "%s 非空" % m.group(1), t)
+    t = re.sub(r"#(\w+)\s*==\s*0", lambda m: "%s 为空" % m.group(1), t)
+    if re.search(r"Duel\.|:\s*Is|GetLocationCount|#\w|[()]|\b(?:and|or|not)\b", t) or re.fullmatch(r"!?\s*[A-Za-z_]\w*", t):
+        return {"text": "动态条件：" + s[:110], "quality": "dynamic", "raw": s[:240]}
+    return {"text": t[:110], "quality": "static", "raw": s[:240]}
+
+
+def _lua_word_tokens(body):
+    """Identifier/keyword tokens with offsets; skips Lua strings."""
+    out = []
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch in ("\"", "'"):
+            q = ch
+            i += 1
+            while i < n:
+                if body[i] == "\\":
+                    i += 2
+                    continue
+                if body[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "[" and i + 1 < n and body[i + 1] == "[":
+            j = body.find("]]", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i
+            while j < n and (body[j].isalnum() or body[j] == "_"):
+                j += 1
+            out.append((body[i:j], i))
+            i = j
+            continue
+        i += 1
+    return out
+
+
+def if_branch_segments(body):
+    """Return branch segments for every if/elseif/else in a Lua body.
+
+    Each segment: {block,index,label,condition,raw,start,end,line}.  Conditions
+    are best-effort summaries (quality dynamic when untranslatable).  Only if
+    blocks create branch segments; for/while/function/do/repeat blocks are
+    tracked so their `end` tokens do not close an if block by mistake."""
+    toks = _lua_word_tokens(body)
+    stack = []
+    segments = []
+    block_seq = 0
+
+    def close_if(offset):
+        if stack and stack[-1].get("kind") == "if":
+            ent = stack[-1]
+            br = ent["branches"][ent["cur"]]
+            if br.get("end") is None:
+                br["end"] = offset
+                segments.append(br)
+
+    i = 0
+    while i < len(toks):
+        w, pos = toks[i]
+        if w == "if":
+            j = i + 1
+            while j < len(toks) and toks[j][0] != "then":
+                j += 1
+            cond = body[pos + 2:toks[j][1]] if j < len(toks) else ""
+            block_seq += 1
+            ent = {"kind": "if", "block": block_seq, "cur": 0, "branches": []}
+            ent["branches"].append({"block": block_seq, "index": 1, "label": "if#1",
+                                    "condition": _condition_summary(cond), "raw": _collapse_ws(cond),
+                                    "start": pos, "end": None,
+                                    "line": body.count("\n", 0, pos) + 1})
+            stack.append(ent)
+            i = j + 1
+            continue
+        if w == "elseif":
+            j = i + 1
+            while j < len(toks) and toks[j][0] != "then":
+                j += 1
+            cond = body[pos + 6:toks[j][1]] if j < len(toks) else ""
+            if stack and stack[-1].get("kind") == "if":
+                ent = stack[-1]
+                close_if(pos)
+                idx = len(ent["branches"]) + 1
+                ent["branches"].append({"block": ent["block"], "index": idx,
+                                        "label": "elseif#%d" % idx,
+                                        "condition": _condition_summary(cond), "raw": _collapse_ws(cond),
+                                        "start": pos, "end": None,
+                                        "line": body.count("\n", 0, pos) + 1})
+                ent["cur"] = idx - 1
+            i = j + 1
+            continue
+        if w == "else":
+            if stack and stack[-1].get("kind") == "if":
+                ent = stack[-1]
+                close_if(pos)
+                idx = len(ent["branches"]) + 1
+                ent["branches"].append({"block": ent["block"], "index": idx,
+                                        "label": "else#%d" % idx,
+                                        "condition": {"text": "其余情况", "quality": "static", "raw": ""},
+                                        "raw": "", "start": pos, "end": None,
+                                        "line": body.count("\n", 0, pos) + 1})
+                ent["cur"] = idx - 1
+            i += 1
+            continue
+        if w in ("for", "while"):
+            stack.append({"kind": "loop", "do_seen": False})
+            i += 1
+            continue
+        if w == "do":
+            if stack and stack[-1].get("kind") == "loop" and not stack[-1].get("do_seen"):
+                stack[-1]["do_seen"] = True
+            else:
+                stack.append({"kind": "do"})
+            i += 1
+            continue
+        if w == "function":
+            stack.append({"kind": "func"})
+            i += 1
+            continue
+        if w == "repeat":
+            stack.append({"kind": "repeat"})
+            i += 1
+            continue
+        if w == "until":
+            if stack and stack[-1].get("kind") == "repeat":
+                stack.pop()
+            i += 1
+            continue
+        if w == "end":
+            if stack:
+                ent = stack.pop()
+                if ent.get("kind") == "if":
+                    br = ent["branches"][ent["cur"]]
+                    if br.get("end") is None:
+                        br["end"] = pos
+                        segments.append(br)
+            i += 1
+            continue
+        i += 1
+    for ent in stack:
+        if ent.get("kind") == "if":
+            for br in ent["branches"]:
+                if br.get("end") is None:
+                    br["end"] = len(body)
+                    segments.append(br)
+    return segments
+
+
+def branch_path_at(segments, offset):
+    inside = [s for s in segments if s["start"] <= offset < (s.get("end") if s.get("end") is not None else 1 << 30)]
+    inside.sort(key=lambda s: s["start"])
+    seen = set()
+    out = []
+    for s in inside:
+        key = (s.get("owner"), s.get("block"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(s)
+    return out
+
+
+def _branch_fields(path):
+    if not path:
+        return {}
+    return {"branch": path[-1]["label"],
+            "branch_path": " > ".join(s["label"] for s in path),
+            "branch_path_id": ">".join("%s@%s:%s" % (s.get("owner") or "fn", s["block"], s["label"]) for s in path),
+            "branch_condition": path[-1]["condition"]["text"],
+            "branch_condition_raw": path[-1]["condition"].get("raw") or path[-1].get("raw") or "",
+            "branch_condition_quality": path[-1]["condition"]["quality"],
+            "branch_detail": [{"function": s.get("owner"), "block": s["block"], "label": s["label"],
+                                "premise": s["condition"]["text"],
+                                "premise_quality": s["condition"]["quality"],
+                                "line": s["line"]} for s in path]}
+
+
+def _is_normal_prompt(p):
+    """True when every enclosing branch is the first branch (if#1)."""
+    for seg in (p.get("branch_detail") or []):
+        if seg.get("label") != "if#1":
+            return False
+    return True
+
+
+def prompt_paths(prompts):
+    """Additive normal-path vs branch-variant view of a prompt sequence."""
+    normal = []
+    variants = {}
+    order = []
+    for p in prompts or []:
+        brief = {"prompt": p.get("prompt"), "phase": p.get("phase")}
+        if p.get("implicit"):
+            brief["implicit"] = True
+        if p.get("branch_path_id"):
+            brief["branch"] = p.get("branch_path")
+        if _is_normal_prompt(p):
+            normal.append(brief)
+        else:
+            key = p.get("branch_path_id") or "variant"
+            if key not in variants:
+                variants[key] = {"branch": p.get("branch_path"),
+                                 "condition": p.get("branch_condition"),
+                                 "condition_quality": p.get("branch_condition_quality"),
+                                 "prompts": []}
+                order.append(key)
+            variants[key]["prompts"].append(brief)
+    return {"normal": normal, "variants": [variants[k] for k in order]}
+
+
+def branch_index(prompts):
+    """Branch groups (normal and variants) with their prompts and conditions."""
+    groups = {}
+    order = []
+    for p in prompts or []:
+        if not p.get("branch_path_id"):
+            continue
+        key = p.get("branch_path_id")
+        if key not in groups:
+            groups[key] = {"branch": p.get("branch_path"),
+                           "condition": p.get("branch_condition"),
+                           "condition_quality": p.get("branch_condition_quality"),
+                           "normal": _is_normal_prompt(p), "prompts": []}
+            order.append(key)
+        item = {"prompt": p.get("prompt"), "phase": p.get("phase")}
+        if p.get("implicit"):
+            item["implicit"] = True
+        groups[key]["prompts"].append(item)
+    return [groups[k] for k in order]
+
+
+def _zone_may_need_place(zone_expr):
+    """Can a SpecialSummon with this zone argument ask select_place?
+
+    Engine rule: the player selects the zone only when more than one legal
+    place exists (EMZ has two columns; main monster zones up to five).
+    zone omitted/0 = any monster zone -> may ask.  A mask without
+    MZONE(0x4)/EMZONE(0x60) cannot ask.  Unknown expressions are treated as
+    "may ask" (advisory hint; dynamic)."""
+    z = str(zone_expr or "").strip()
+    if not z or z in ("0", "nil", "false"):
+        return True, "any"
+    low = z.lower()
+    if "LOCATION_EMZONE" in z or "LOCATION_EMZ" in z or "0x60" in low:
+        return True, "emz"
+    if "LOCATION_MZONE" in z:
+        return True, "monster"
+    if "LOCATION_ONFIELD" in z:
+        return True, "monster"
+    if "LOCATION_" in z:
+        return False, "other"
+    m = re.fullmatch(r"0x[0-9a-fA-F]+|\d+", z)
+    if m:
+        try:
+            v = int(z, 0)
+        except ValueError:
+            return True, "dynamic"
+        if v == 0:
+            return True, "any"
+        if v & 0x60:
+            return True, "emz"
+        if v & 0x4:
+            return True, "monster"
+        return False, "other"
+    return True, "dynamic"
+
+
 # --- effect blocks ---------------------------------------------------------
 
 def parse_setters(block):
@@ -261,6 +566,117 @@ def parse_setters(block):
 def _set(setters, name):
     vals = setters.get(name) or []
     return vals[-1] if vals else ""
+
+
+# --- 2027-01-02 card-text effect ordinal -> engine description mapping -------
+# A card's Lua script usually sets one effect text per numbered effect with
+# `aux.Stringid(<this card id>, K)`: K=0 is card text ①, K=1 is ②, ...
+# (`aux.Stringid(code, id) = code*16+id`).  `effect=N` in the flow DSL means
+# the N-th numbered effect (1-based) and the compiler turns it into the engine
+# description.  This static mapping is authored from the script's own
+# SetDescription offsets; anything that does not map unambiguously is recorded
+# as a conflict / unmapped entry and NEVER guessed.
+EFFECT_NUMBERS_SCHEMA = "ygo-card-effect-numbers/1"
+
+
+def _script_int_locals(text):
+    """Numeric `local NAME = <int>` constants (for aux.Stringid(id, K))."""
+    out = {}
+    for m in re.finditer(r"(?:^|[;\s])local\s+([A-Za-z_]\w*)\s*=\s*(\d+)\s*(?:[;\n]|$)", text or ""):
+        out[m.group(1)] = int(m.group(2))
+    return out
+
+
+def _safe_int_expr(expr, env):
+    """Evaluate a tiny integer expression (numbers, +-*, parentheses, names)."""
+    s = str(expr or "").strip()
+    if not s:
+        return None
+    try:
+        node = ast.parse(s, mode="eval").body
+    except Exception:
+        return None
+
+    def ev(n):
+        if isinstance(n, ast.Expression):
+            return ev(n.body)
+        if isinstance(n, ast.Constant) and isinstance(n.value, int) and not isinstance(n.value, bool):
+            return int(n.value)
+        if isinstance(n, ast.Name):
+            v = env.get(n.id)
+            return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+            v = ev(n.operand)
+            if v is None:
+                return None
+            return -v if isinstance(n.op, ast.USub) else v
+        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Add, ast.Sub, ast.Mult)):
+            a, b = ev(n.left), ev(n.right)
+            if a is None or b is None:
+                return None
+            if isinstance(n.op, ast.Add):
+                return a + b
+            if isinstance(n.op, ast.Sub):
+                return a - b
+            return a * b
+        return None
+
+    try:
+        return ev(node)
+    except Exception:
+        return None
+
+
+def _split_call_args(inner):
+    parts, depth, cur = [], 0, []
+    for ch in str(inner or ""):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+            continue
+        cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    return parts
+
+
+def resolve_set_description(expr, cid, local_nums=None):
+    """(desc, offset, quality, kind) for a SetDescription(expr) text.
+
+    Only `aux.Stringid(base, offset)` and plain integer expressions are
+    resolved.  The offset is the card-text ordinal - 1; `desc = base*16+offset`.
+    """
+    raw = str(expr or "").strip()
+    if not raw:
+        return None, None, "missing", None
+    env = dict(local_nums or {})
+    env.setdefault("id", int(cid))
+    env.setdefault("cid", int(cid))
+    m = re.search(r"(?:aux\s*\.\s*)?Stringid\s*\(([^()]*)\)", raw)
+    if m:
+        parts = _split_call_args(m.group(1))
+        if len(parts) == 2:
+            base = _safe_int_expr(parts[0], env)
+            off = _safe_int_expr(parts[1], env)
+            if base is not None and off is not None and off >= 0:
+                return base * 16 + off, off, "resolved", "stringid"
+        return None, None, "unresolved", "stringid"
+    val = _safe_int_expr(raw, env)
+    if val is not None:
+        return val, None, "resolved", "literal"
+    return None, None, "unresolved", None
+
+
+def empty_effect_numbers(note=None):
+    out = {"schema": EFFECT_NUMBERS_SCHEMA, "source": "set_description_offset",
+           "numbers": {}, "conflicts": [], "unmapped": []}
+    if note:
+        out["note"] = note
+    return out
 
 
 def extract_effects(funcs, initial):
@@ -713,15 +1129,24 @@ class EffectAnalyzer(object):
                         best = t
         return best
 
-    def analyze_fn(self, fn_name, phase, effect_name, depth=0, parent_hint=None):
-        """Return (prompts, unresolved) for a function and its callees in call order."""
+    def analyze_fn(self, fn_name, phase, effect_name, depth=0, parent_hint=None, inherited_branch=None):
+        """Return (prompts, unresolved) for a function and its callees in call order.
+
+        Prompts get additive branch fields (branch/branch_path/condition) when
+        they sit inside a Lua if/elseif/else block.  Duel.SpecialSummon calls
+        that may make the engine ask select_place get a synthetic implicit
+        place prompt at the summon site."""
         fn = self.funcs.get(fn_name)
         if not fn:
             return [], [{"function": fn_name, "phase": phase, "reason": "function_not_in_script"}]
         events = []
         unresolved = []
+        inherited = list(inherited_branch or [])
         body = fn["body"]
         hdr_end = body.find("\n") + 1 if "\n" in body else len(body)
+        segments = if_branch_segments(body)
+        for seg in segments:
+            seg["owner"] = fn_name
         # collect prompt calls and script-function calls with offsets
         cands = []
         for prompt, kind, pat in PROMPT_PATTERNS:
@@ -744,29 +1169,41 @@ class EffectAnalyzer(object):
         cands = [c for c in cands if c[0] >= hdr_end]
         # remove nested prompt calls that are inside arguments of another prompt? rare; keep order
         cands.sort(key=lambda x: x[0])
-        # avoid analysing same helper twice within this stack
-        for c in cands:
+        # merge prompt/callee items with SpecialSummon sites by source offset
+        items = [(c[0], 1, "cand", c) for c in cands]
+        for site in self._summon_sites(fn, body):
+            items.append((site["offset"], 0, "summon_site", site))
+        items.sort(key=lambda x: (x[0], x[1]))
+        for off, _rank, item_kind, payload in items:
+            path = inherited + branch_path_at(segments, off)
+            bfields = _branch_fields(path)
+            if item_kind == "summon_site":
+                ev = self._place_prompt(fn_name, payload, phase, effect_name, bfields)
+                if ev:
+                    events.append(ev)
+                continue
+            c = payload
             kind = c[1]
             if kind == "call":
                 if depth >= 4:
                     unresolved.append({"function": c[2], "phase": phase, "reason": "depth"})
                     continue
-                sub_p, sub_u = self.analyze_fn(c[2], phase, effect_name, depth + 1, parent_hint)
+                sub_p, sub_u = self.analyze_fn(c[2], phase, effect_name, depth + 1, parent_hint,
+                                               inherited_branch=path)
                 events.extend(sub_p)
                 unresolved.extend(sub_u)
                 continue
             if kind == "group_select":
-                prompt = "select_card"
                 var = c[2]
                 args = split_args(c[5])
                 if len(args) < 3:
                     continue
                 ev = self._group_prompt(fn, var, args, body, c[0], phase, effect_name, "group_select")
                 if ev:
+                    ev.update(bfields)
                     events.append(ev)
                 continue
             if kind == "group_select_sub":
-                prompt = "select_card"
                 ev = {"prompt": "select_unselect_card", "phase": phase, "effect": effect_name,
                       "kind": "select_sub_group", "function": fn_name, "flow_supported": True,
                       "line": line_of(fn, c[0]), "min": None, "max": None,
@@ -783,8 +1220,56 @@ class EffectAnalyzer(object):
             ev = self._direct_prompt(fn, fn_name, body, prompt, pkind, raw_name, inner, start, phase, effect_name)
             if ev:
                 ev["hint"] = self._hint_before(body, start)
+                ev.update(bfields)
                 events.append(ev)
         return events, unresolved
+
+    SUMMON_CALLS = (
+        ("Duel.SpecialSummon", 7),
+        ("Duel.SpecialSummonStep", 7),
+        ("Duel.SpecialSummonGroup", 6),
+        ("Duel.SpecialSummonRule", None),
+    )
+
+    def _summon_sites(self, fn, body):
+        out = []
+        for api, zone_idx in self.SUMMON_CALLS:
+            for m in re.finditer(re.escape(api) + r"\s*\(", body):
+                inner, end = read_paren(body, m.end() - 1)
+                args = split_args(inner)
+                if zone_idx is None:
+                    zone = args[-1] if len(args) >= 4 else ""
+                else:
+                    zone = args[zone_idx] if len(args) > zone_idx else ""
+                may, zkind = _zone_may_need_place(zone)
+                if not may:
+                    continue
+                out.append({"offset": m.start(), "api": api, "zone": zone, "zone_kind": zkind,
+                            "raw": body[m.start():end].strip(), "line": line_of(fn, m.start())})
+        out.sort(key=lambda x: x["offset"])
+        return out
+
+    def _place_prompt(self, fn_name, site, phase, effect_name, bfields):
+        zk = site.get("zone_kind")
+        if zk == "emz":
+            ftext = ("特召到额外怪兽区域（zone=0x60/EMZONE）：额外怪兽区有2格；存在多个合法落位时"
+                     "引擎会问放置位置（select_place）")
+        elif zk == "dynamic":
+            ftext = ("特召落位参数 %s 为动态：存在多个合法落位时引擎可能问放置位置（select_place）"
+                     % (site.get("zone") or "?"))
+        else:
+            ftext = ("怪兽区特召落位（zone=%s）：主怪兽区/额外怪兽区存在多个合法位置时"
+                     "引擎会问放置位置（select_place）") % (site.get("zone") or "0")
+        return {"prompt": "select_place", "phase": phase, "effect": effect_name,
+                "kind": "implicit_place", "function": fn_name, "line": site.get("line"),
+                "implicit": True, "dynamic": zk != "static", "flow_supported": True,
+                "api": site.get("api"), "zone_arg": site.get("zone") or "0",
+                "raw_call": (site.get("raw") or "")[:200],
+                "filter": {"text": ftext, "quality": "dynamic", "raw": (site.get("raw") or "")[:240]},
+                "note": ("引擎在特召后询问放置位置（可能）：仅当存在多个合法落位时询问；flow 写 "
+                         "place zone=... column=... 或 place 序号；不写则由默认决策链"
+                         "（经验默认 > mechanic 首个合法位）覆盖，不会改变卡效"),
+                **bfields}
 
     def _group_prompt(self, fn, var, args, body, offset, phase, effect_name, kind):
         # args[0] is usually tp/1-tp; find the group assignment for var
@@ -1043,6 +1528,41 @@ def chain_profile(card_type, effect_modes):
             "note": note}
 
 
+def annotate_spsummon_metadata(timings, prompts):
+    """2027-01-01 additive SpecialSummon metadata for the spsummon macro.
+
+    Marks the effect SpecialSummon target prompt (select_card with
+    HINTMSG_SPSUMMON) and implicit SpecialSummon placement prompt, and attaches
+    per-effect `spsummon` metadata.  Purely additive; existing fields unchanged.
+    """
+    n_t = n_p = 0
+    for p in prompts or []:
+        if not isinstance(p, dict):
+            continue
+        if p.get("prompt") == "select_card" and p.get("hint") == "HINTMSG_SPSUMMON":
+            p["special_summon_target"] = True
+            n_t += 1
+        if (p.get("prompt") == "select_place"
+                and (str(p.get("api") or "").startswith("Duel.SpecialSummon")
+                     or p.get("implicit"))):
+            p["special_summon_place"] = True
+            n_p += 1
+    n_fx = 0
+    for t in timings or []:
+        if not isinstance(t, dict):
+            continue
+        ev = t.get("effect")
+        tp = [p for p in prompts or []
+              if isinstance(p, dict) and p.get("effect") == ev and p.get("special_summon_target")]
+        pp = [p for p in prompts or []
+              if isinstance(p, dict) and p.get("effect") == ev and p.get("special_summon_place")]
+        if tp or pp:
+            t["spsummon"] = {"target_prompts": len(tp), "place_prompts": len(pp),
+                            "target_prompt_names": [p.get("prompt") for p in tp[:4]],
+                            "place_prompt_names": [p.get("prompt") for p in pp[:4]]}
+            n_fx += 1
+    return {"target_prompts": n_t, "place_prompts": n_p, "effects": n_fx}
+
 def effect_summary(trigger, cost, prompts):
     parts = [trigger.get("text") or ""]
     if cost.get("has_cost"):
@@ -1051,10 +1571,37 @@ def effect_summary(trigger, cost, prompts):
     else:
         parts.append("cost: 无（脚本未声明 SetCost/REASON_COST）")
     if prompts:
-        pp = []
+        def _brief(p):
+            name = p.get("prompt") or "?"
+            if p.get("implicit"):
+                name += "(隐式，可能)"
+            return "%s[%s]" % (name, p.get("phase"))
+
+        normal = [p for p in prompts if _is_normal_prompt(p)]
+        variants = []
+        seen = {}
         for p in prompts:
-            pp.append("%s[%s]" % (p.get("prompt"), p.get("phase")))
-        parts.append("会问: " + "、".join(pp))
+            if _is_normal_prompt(p):
+                continue
+            key = p.get("branch_path_id") or "variant"
+            if key not in seen:
+                seen[key] = {"branch": p.get("branch_path") or "分支",
+                             "condition": p.get("branch_condition") or "dynamic",
+                             "items": []}
+                variants.append(key)
+            seen[key]["items"].append(_brief(p))
+        if normal:
+            parts.append("正常路径会问: " + "、".join(_brief(p) for p in normal))
+        else:
+            parts.append("正常路径会问: 无（全部提示在分支内）")
+        if variants:
+            vs = []
+            for k in variants[:4]:
+                v = seen[k]
+                vs.append("%s（%s）→ %s" % (v["branch"], str(v["condition"])[:44], "、".join(v["items"])))
+            if len(variants) > 4:
+                vs.append("另有 %d 个分支变体" % (len(variants) - 4))
+            parts.append("分支变体: " + "；".join(vs))
     else:
         parts.append("会问: 无 prompt（自动结算）")
     return "；".join(x for x in parts if x)
@@ -1080,6 +1627,7 @@ def build_contract(cid, cdb_info, cdb_names, script_dir, cdb_path, calibration=N
         base.update({"extraction": {"status": "unknown", "notes": ["no script c%d.lua" % cid],
                                     "effects_found": 0},
                      "chain": chain_profile(card["type"], []), "timings": [], "cost": {},
+                     "effect_numbers": empty_effect_numbers("no_script"),
                      "prompts": [], "summary": ["【%s】%s 无 Lua 脚本：仅 cdb 卡文可用，契约未知。" % (card["name"], cid)],
                      "calibration": cal or {"status": "unknown"}})
         return base
@@ -1090,6 +1638,7 @@ def build_contract(cid, cdb_info, cdb_names, script_dir, cdb_path, calibration=N
         base.update({"extraction": {"status": "unknown", "notes": ["script read failed: " + str(exc)][:2],
                                     "effects_found": 0},
                      "chain": chain_profile(card["type"], []), "timings": [], "cost": {},
+                     "effect_numbers": empty_effect_numbers("script_read_failed"),
                      "prompts": [], "summary": ["【%s】脚本读取失败；契约未知。" % card["name"]],
                      "calibration": cal or {"status": "unknown"}})
         return base
@@ -1105,6 +1654,7 @@ def build_contract(cid, cdb_info, cdb_names, script_dir, cdb_path, calibration=N
         notes.append("initial_effect 未找到")
         base.update({"extraction": {"status": "unknown", "notes": notes, "effects_found": 0},
                      "chain": chain_profile(card["type"], []), "timings": [], "cost": {},
+                     "effect_numbers": empty_effect_numbers("initial_effect_missing"),
                      "prompts": [], "summary": ["【%s】脚本未找到 initial_effect：契约未知。" % card["name"]],
                      "calibration": cal or {"status": "unknown"}})
         return base
@@ -1114,7 +1664,12 @@ def build_contract(cid, cdb_info, cdb_names, script_dir, cdb_path, calibration=N
     cost_by_effect = {}
     prompts_all = []
     unresolved_all = []
+    branches_all = []
     effect_modes = []
+    numeric_locals = _script_int_locals(raw)
+    numeric_locals.update(_script_int_locals(initial.get("body") or ""))
+    effect_number_groups = {}
+    effect_number_unmapped = []
     for idx, eff in enumerate(effects):
         s = eff["setters"]
         etype = _set(s, "SetType")
@@ -1124,6 +1679,7 @@ def build_contract(cid, cdb_info, cdb_names, script_dir, cdb_path, calibration=N
         ehint = _set(s, "SetHintTiming")
         ecl = _set(s, "SetCountLimit")
         edesc = _set(s, "SetDescription")
+        _desc, _off, _dq, _dk = resolve_set_description(edesc, cid, numeric_locals)
         types = tokens(etype)
         events = tokens(ecode, "EVENT_")
         phases = tokens(ecode, "PHASE_")
@@ -1186,7 +1742,27 @@ def build_contract(cid, cdb_info, cdb_names, script_dir, cdb_path, calibration=N
                 "phases": phases, "hint_timings": hints, "property_flags": props,
                 "range": ranges, "forced": forced, "text": timing_text,
                 "set_code_raw": ecode.strip(), "line": eff.get("line"),
-                "cloned_from": eff.get("cloned_from")}
+                "cloned_from": eff.get("cloned_from"),
+                "register_order": idx + 1,
+                "description": {"expr": edesc, "desc": _desc, "offset": _off,
+                                "kind": _dk, "quality": _dq}}
+        # 2027-01-02: card-text ordinal mapping.  Only aux.Stringid offsets map
+        # to a numbered effect; a duplicate ordinal is a conflict (never guess).
+        if _dk == "stringid" and _off is not None and _dq == "resolved":
+            _num = int(_off) + 1
+            effect_number_groups.setdefault(_num, []).append({
+                "number": _num, "desc": _desc, "desc_offset": int(_off),
+                "desc_expr": edesc, "mode": mode, "forced": forced,
+                "lua_effect": eff["name"], "register_order": idx + 1,
+                "timing_index": idx, "line": eff.get("line"),
+                "cloned_from": eff.get("cloned_from")})
+        else:
+            effect_number_unmapped.append({
+                "lua_effect": eff["name"], "register_order": idx + 1,
+                "desc_expr": edesc, "desc": _desc, "offset": _off,
+                "reason": ("desc_missing" if _dq == "missing"
+                           else "desc_not_stringid" if _dq == "resolved"
+                           else "desc_unresolved")})
         timings.append(trig)
         # cost
         cost_ref = _set(s, "SetCost")
@@ -1212,15 +1788,20 @@ def build_contract(cid, cdb_info, cdb_names, script_dir, cdb_path, calibration=N
             for u in unr:
                 u["effect"] = eff["name"]
                 unresolved_all.append(u)
-        # dedupe (same prompt called twice in different branch helpers with same line?) keep order
-        eprompts.sort(key=lambda p: (p.get("line") or 0))
+        # keep extraction order (execution order); sorting by absolute Lua line
+        # would scramble prompts produced by helper functions defined elsewhere
         cost_prompts = list((cost or {}).get("prompts") or [])
         allp = cost_prompts + eprompts
         if allp:
             prompts_all.extend(allp)
+        for b in branch_index(allp):
+            b = dict(b)
+            b["effect"] = eff["name"]
+            branches_all.append(b)
         summary = effect_summary(trig, cost or {}, allp)
         trig["cost"] = cost if cost.get("has_cost") else None
         trig["prompts"] = len(allp)
+        trig["prompt_paths"] = prompt_paths(allp)
         trig["summary"] = summary
     # dedupe unresolved duplicates
     seen_u = set()
@@ -1251,6 +1832,11 @@ def build_contract(cid, cdb_info, cdb_names, script_dir, cdb_path, calibration=N
     # prompts summary lines (aggregated, in order)
     for p in prompts_all:
         ftxt = (p.get("filter") or {}).get("text") or ""
+        btag = ""
+        if p.get("branch_path"):
+            btag = "[分支 %s: %s] " % (p.get("branch_path"), str(p.get("branch_condition") or "dynamic")[:40])
+        if p.get("implicit"):
+            btag = "[隐式落位，可能] " + btag
         if p["prompt"] == "select_card":
             zone = "".join(p.get("zones") or []) or ""
             pl = "".join(p.get("players") or []) or ""
@@ -1259,15 +1845,15 @@ def build_contract(cid, cdb_info, cdb_names, script_dir, cdb_path, calibration=N
             cnt = ""
             if p.get("min") is not None or p.get("max") is not None:
                 cnt = " %s-%s 张" % (p.get("min"), p.get("max"))
-            summary_lines.append("  · [%s] select_card: %s%s%s%s（%s）" % (
-                p.get("phase"), pl, zone, cnt, ftxt, (p.get("note") or "").strip() or p.get("kind") or ""))
+            summary_lines.append("  · [%s] %sselect_card: %s%s%s%s（%s）" % (
+                p.get("phase"), btag, pl, zone, cnt, ftxt, (p.get("note") or "").strip() or p.get("kind") or ""))
         elif p["prompt"] in ("select_yesno", "select_effect_yn"):
-            summary_lines.append("  · [%s] %s: %s" % (p.get("phase"), p["prompt"], ftxt))
+            summary_lines.append("  · [%s] %s%s: %s" % (p.get("phase"), btag, p["prompt"], ftxt))
         elif p["prompt"] == "select_option":
-            summary_lines.append("  · [%s] select_option: %d 个选项（0基序号）" % (
-                p.get("phase"), int(p.get("option_count") or 0)))
+            summary_lines.append("  · [%s] %sselect_option: %d 个选项（0基序号）" % (
+                p.get("phase"), btag, int(p.get("option_count") or 0)))
         else:
-            summary_lines.append("  · [%s] %s: %s" % (p.get("phase"), p["prompt"], ftxt))
+            summary_lines.append("  · [%s] %s%s: %s" % (p.get("phase"), btag, p["prompt"], ftxt))
     if chain.get("note"):
         summary_lines.append("  · 连锁: " + chain["note"])
     unknown_prompts = [p for p in prompts_all if ((p.get("filter") or {}).get("quality") == "unknown")]
@@ -1279,12 +1865,34 @@ def build_contract(cid, cdb_info, cdb_names, script_dir, cdb_path, calibration=N
         notes.append("存在 %d 个候选范围未能静态解析的 prompt（quality=unknown）；请按卡文/dryrun 核实" % len(unknown_prompts))
     if dynamic_prompts:
         notes.append("存在 %d 个动态候选 prompt（quality=dynamic，按场况/条件决定，真实 dryrun 为准）" % len(dynamic_prompts))
+    implicit_places = [p for p in prompts_all if p.get("implicit") and p.get("prompt") == "select_place"]
+    if implicit_places:
+        notes.append("存在 %d 个隐式落位提示（select_place，implicit=true）：特召存在多个合法落位时引擎才询问；"
+                     "flow 可显式写 place 或由默认决策链/真实 dryrun 判定" % len(implicit_places))
+    _sp_meta = annotate_spsummon_metadata(timings, prompts_all)
+    effect_numbers = empty_effect_numbers()
+    for _num, _items in sorted(effect_number_groups.items()):
+        if len(_items) == 1:
+            effect_numbers["numbers"][str(_num)] = _items[0]
+        else:
+            effect_numbers["conflicts"].append({
+                "number": _num,
+                "effects": [str(x.get("lua_effect")) for x in _items],
+                "descs": [x.get("desc") for x in _items],
+                "reason": "multiple_effects_share_description_offset"})
+    effect_numbers["unmapped"] = effect_number_unmapped
+    if _sp_meta.get("target_prompts") or _sp_meta.get("place_prompts"):
+        notes.append("存在效果特殊召唤 prompt（目标=%d，落位=%d）：被效果特召的卡有登场诱发时，"
+                     "flow 用 spsummon <被召唤卡> { place … chain <卡> { effect { … } } }（空块=不发动可选登场诱发）；"
+                     "真实 dryrun 为准" % (_sp_meta.get("target_prompts"), _sp_meta.get("place_prompts")))
     base.update({"extraction": {"status": quality, "notes": notes,
                                 "effects_found": len(effects),
                                 "register_calls": register_count,
                                 "unresolved": unresolved[:12]},
                  "chain": chain, "timings": timings, "cost": cost_by_effect,
-                 "prompts": prompts_all, "summary": summary_lines})
+                 "spsummon": _sp_meta,
+                 "effect_numbers": effect_numbers,
+                 "prompts": prompts_all, "branches": branches_all, "summary": summary_lines})
     base["calibration"] = cal or {"status": "static_only"}
     return base
 

@@ -2,17 +2,17 @@
 # Copyright (c) 2026 YgoPlayer contributors
 """Declarative select_chain response policy engine.
 
-A policy is JSON data (schema ygo-response-policy/1), one default per deck in
-app/policies/<deck>.json.  It is consulted when WindBot offers select_chain:
+A policy is JSON data (schema ygo-response-policy/1), one default per deck,
+supplied by the integrating host.  The engine classifies each select_chain
+window:
 
-    pass  -> handled immediately with choice ["no"], no LLM call
-    ask   -> call the LLM (rule/context is appended to its prompt)
-    respond -> call the LLM, with recommended card names to prefer
+    pass    -> handled immediately with choice ["no"]
+    ask     -> decision is left to the host (for example an LLM loop)
+    respond -> decision is left to the host, with recommended card names
 
-Anything the policy is not sure about falls through to the LLM (default ask).
-The LLM can revise the session policy through the controlled /v1/policy API
-(validated here) or by returning a policy_patch in its answer; revisions are
-recorded in the session policy timeline and event log.
+Anything the policy is not sure about defaults to ask.  A host may support
+revisions / policy_patch in its own session API; this module only validates
+and evaluates policy documents.
 """
 import copy
 import re
@@ -74,7 +74,7 @@ def validate_policy(doc, deck=None):
     elif deck is not None and doc.get("deck") != deck:
         errors.append("deck mismatch: policy is for %r, session deck is %r" % (doc.get("deck"), deck))
     if doc.get("default_action", "ask") != "ask":
-        errors.append("default_action must be \"ask\" (uncertain -> LLM)")
+        errors.append("default_action must be \"ask\" (uncertain -> host decides)")
     rules = doc.get("rules")
     if not isinstance(rules, list):
         errors.append("rules must be a list")
@@ -576,7 +576,7 @@ def repeat_signature(turn, phase, offers, rule_id=""):
 
 
 def context_lines(policy, outcome, max_rules=8):
-    """Compact policy context appended to the LLM decision prompt."""
+    """Compact policy context appended to the host's decision prompt."""
     policy = policy or {}
     lines = ["响应策略 deck=%s 判定=%s%s" % (
         policy.get("deck"), (outcome or {}).get("decision"),
